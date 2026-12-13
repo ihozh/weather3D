@@ -2283,7 +2283,12 @@ function createRainParticleSeeds(count) {
   const phases = new Float32Array(count);
   const sizes = new Float32Array(count);
   const rainHints = new Float32Array(count);
-  const cells = rainParticleCells();
+  // With no rain anywhere, seed zero-strength particles: the shaders hide
+  // them, so a dry forecast shows no rain at all.
+  const rainCells = rainParticleCells();
+  const cells = rainCells.length > 0
+    ? rainCells
+    : [{ x: 0, y: 0, width: 1, height: 1, strength: 0, weight: 1 }];
   const cumulative = [];
   let total = 0;
 
@@ -2318,9 +2323,10 @@ function createRainParticleSeeds(count) {
 }
 
 function rainParticleCells() {
-  const fallback = [{ x: 0, y: 0, width: 1, height: 1, strength: 0.25, weight: 1 }];
+  // Cells that have rain in the selected time. Empty means "no rain" (or no
+  // rain data), and callers must draw nothing.
   const frames = rainPreview?.frames ?? [];
-  if (frames.length === 0) return fallback;
+  if (frames.length === 0) return [];
   const frame0 = frames[0];
   const frame1 = frames[1] ?? frame0;
   const width = frame0.shape.x;
@@ -2348,7 +2354,7 @@ function rainParticleCells() {
     }
   }
 
-  return cells.length > 0 ? cells : fallback;
+  return cells;
 }
 
 async function loadRainPreview() {
