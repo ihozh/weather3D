@@ -99,6 +99,13 @@ let rainPreview = null;
 let rainLayerRebuildTimer = 0;
 let lastFrameTime = performance.now();
 
+// `?clouds=half` raymarches the cloud volume into a half-resolution buffer
+// and composites it back over the scene (a quarter of the pixels to march).
+// Without the parameter the clouds are drawn directly at full resolution.
+const halfResClouds = new URLSearchParams(window.location.search).get("clouds") === "half";
+const CLOUD_LAYER = 1;
+let cloudHalfRes = null;
+
 boot();
 
 async function boot() {
@@ -406,7 +413,12 @@ function refreshEnvironment(force = false) {
   if (!force && lastBakedSunDir.dot(skySunPosition) > 0.997) return;
 
   const previousTarget = envRenderTarget;
+  // The screen-space cloud quad must not be baked into the environment map.
+  const cloudQuad = cloudHalfRes?.quad;
+  const cloudQuadVisible = cloudQuad?.visible ?? false;
+  if (cloudQuad) cloudQuad.visible = false;
   envRenderTarget = pmremGenerator.fromScene(scene, 0.04);
+  if (cloudQuad) cloudQuad.visible = cloudQuadVisible;
   scene.environment = envRenderTarget.texture;
   lastBakedSunDir.copy(skySunPosition);
   if (previousTarget) previousTarget.dispose();
@@ -1555,6 +1567,93 @@ function addVolumeCloud(group, volume) {
   mesh.renderOrder = 8;
   mesh.visible = !volume.empty;
   group.add(mesh);
+  if (halfResClouds) setupHalfResClouds(group, mesh);
+}
+
+// Half-resolution clouds: the cloud box moves to its own layer so the main
+// pass skips it, is rendered alone into a small target each frame, and a
+// screen-filling quad blends that target into the scene at the cloud's place
+// in the draw order.
+function setupHalfResClouds(group, mesh) {
+  mesh.layers.set(CLOUD_LAYER);
+  // Store the shader's (colour, alpha) untouched; blending happens once, when
+  // the quad is composited, exactly as it did for the full-resolution mesh.
+  mesh.material.blending = THREE.NoBlending;
+
+  const target = new THREE.WebGLRenderTarget(1, 1, {
+    type: THREE.HalfFloatType,
+    minFilter: THREE.LinearFilter,
+    magFilter: THREE.LinearFilter,
+    depthBuffer: false,
+  });
+
+  const quad = new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2),
+    new THREE.ShaderMaterial({
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: { cloudMap: { value: target.texture } },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = vec4(position.xy, 0.0, 1.0);
+        }
+      `,
+      fragmentShader: `
+        precision highp float;
+        uniform sampler2D cloudMap;
+        varying vec2 vUv;
+        void main() {
+          vec4 cloud = texture2D(cloudMap, vUv);
+          if (cloud.a < 0.004) discard;
+          gl_FragColor = cloud;
+        }
+      `,
+    }),
+  );
+  quad.frustumCulled = false;
+  quad.renderOrder = mesh.renderOrder;
+  quad.visible = mesh.visible;
+  group.add(quad);
+
+  cloudHalfRes = { group, mesh, quad, target };
+  resizeHalfResClouds();
+}
+
+function resizeHalfResClouds() {
+  if (!cloudHalfRes || !renderer) return;
+  const size = renderer.getDrawingBufferSize(new THREE.Vector2());
+  cloudHalfRes.target.setSize(
+    Math.max(1, Math.round(size.x / 2)),
+    Math.max(1, Math.round(size.y / 2)),
+  );
+}
+
+const cloudClearColor = new THREE.Color();
+function renderHalfResClouds() {
+  if (!cloudHalfRes) return;
+  const { group, mesh, quad, target } = cloudHalfRes;
+  quad.visible = mesh.visible;
+  if (!group.visible || !mesh.visible) return;
+
+  const previousTarget = renderer.getRenderTarget();
+  const previousBackground = scene.background;
+  const previousClearAlpha = renderer.getClearAlpha();
+  renderer.getClearColor(cloudClearColor);
+
+  scene.background = null;
+  renderer.setClearColor(0x000000, 0);
+  renderer.setRenderTarget(target);
+  renderer.clear();
+  camera.layers.set(CLOUD_LAYER);
+  renderer.render(scene, camera);
+  camera.layers.set(0);
+
+  renderer.setRenderTarget(previousTarget);
+  renderer.setClearColor(cloudClearColor, previousClearAlpha);
+  scene.background = previousBackground;
 }
 
 async function addHrrrWindPreviewLayer() {
@@ -3052,6 +3151,7 @@ function resize() {
   if (composer) {
     composer.setSize(clientWidth, clientHeight);
   }
+  resizeHalfResClouds();
   updateDirectionLabels();
 }
 
@@ -3072,6 +3172,7 @@ function animate() {
   updateCloudAnimation();
   updateWeatherParticles();
   updateWindAnimation();
+  renderHalfResClouds();
   if (composer) {
     composer.render();
   } else {
