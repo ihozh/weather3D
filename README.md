@@ -14,6 +14,37 @@ Then open:
 http://localhost:4173
 ```
 
+## Regions
+
+The same page serves several regions; pick one with the `Region` selector or
+the `?region=` URL parameter (default: South Alabama).
+
+| Region | URL | Stations |
+|---|---|---|
+| South Alabama | `/` or `/?region=alabama` | South Alabama Mesonet |
+| Long Island | `/?region=longisland` | NYS Mesonet |
+
+A region is defined in two places that must agree on the bounds:
+
+- [`src/regions.js`](src/regions.js): frontend side (bounds, terrain size,
+  stations, crop legend, data paths)
+- [`scripts/regions.json`](scripts/regions.json): pipeline side (HRRR crop
+  bounds and output directories)
+
+To add a region: add it to both files, then generate its static layers and
+commit them:
+
+```bash
+.venv/bin/python -m pip install geopandas pyogrio   # one-off, local only
+.venv/bin/python scripts/prepare-region-csb.py --region <id>
+node scripts/fetch-usa-detailed-water.mjs <id>
+```
+
+`scripts/build-latest-weather.sh` builds the hourly HRRR assets for every
+region in `scripts/regions.json` from a single GRIB download. Frames are
+resampled from the native HRRR Lambert grid onto a regular lon/lat grid, and
+winds are rotated to true east/north components.
+
 ## Lowest-Cost Deployment
 
 The deployment scaffold for hourly HRRR updates is in

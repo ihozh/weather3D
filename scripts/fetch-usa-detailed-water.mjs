@@ -1,13 +1,27 @@
-const bounds = {
-  west: -88.75,
-  south: 30.14,
-  east: -85.65,
-  north: 31.4,
-};
+// Fetch USA Detailed Water Bodies polygons for one region.
+//
+//   node scripts/fetch-usa-detailed-water.mjs              # default: alabama
+//   node scripts/fetch-usa-detailed-water.mjs longisland
+//
+// Bounds and output path come from scripts/regions.json.
+import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const regionId = process.argv[2] ?? "alabama";
+const { regions } = JSON.parse(
+  await readFile(new URL("./regions.json", import.meta.url), "utf8"),
+);
+const regionEntry = regions.find((entry) => entry.id === regionId);
+if (!regionEntry) {
+  console.error(`Unknown region '${regionId}'. Known: ${regions.map((entry) => entry.id).join(", ")}`);
+  process.exit(2);
+}
+const bounds = regionEntry.bounds;
 
 const service =
   "https://services.arcgis.com/P3ePLMYs2RVChkJx/arcgis/rest/services/USA_Detailed_Water_Bodies/FeatureServer/0";
-const output = new URL("../data/water/usa-detailed-water-bodies.geojson", import.meta.url);
+const output = new URL(`../${regionEntry.water_out}`, import.meta.url);
 
 const pageSize = 1000;
 const tiles = tiledBounds(bounds, 6);
@@ -59,7 +73,7 @@ for (const [tileIndex, tile] of tiles.entries()) {
 
 const payload = {
   type: "FeatureCollection",
-  name: "USA Detailed Water Bodies clipped to South Alabama weather scene",
+  name: `USA Detailed Water Bodies clipped to ${regionEntry.name} weather scene`,
   bbox: [bounds.west, bounds.south, bounds.east, bounds.north],
   metadata: {
     source: service,
@@ -68,7 +82,7 @@ const payload = {
   features: [...features.values()],
 };
 
-const { writeFile } = await import("node:fs/promises");
+await mkdir(dirname(fileURLToPath(output)), { recursive: true });
 await writeFile(output, `${JSON.stringify(payload)}\n`);
 console.log(`Wrote ${payload.features.length} features to ${output.pathname}`);
 

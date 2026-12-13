@@ -3,12 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>South Alabama Agricultural Digital Twin</title>
-    <link rel="stylesheet" href="./styles.css?v=panel-chip-1" />
+    <title>Agricultural Digital Twin</title>
+    <link rel="stylesheet" href="./styles.css?v=regions-1" />
   </head>
   <body>
     <main id="app">
-      <div id="terrainContainer" aria-label="3D terrain model of the South Alabama Mesonet region"></div>
+      <div id="terrainContainer" aria-label="3D terrain model"></div>
       <div class="map-direction north">N</div>
       <div class="map-direction south">S</div>
       <div class="map-direction west">W</div>
@@ -20,6 +20,10 @@
           <button id="toolPanelToggle" class="tool-panel-toggle" type="button" aria-label="Collapse toolbar" aria-expanded="true">›</button>
         </header>
         <div class="tool-panel-body">
+          <label class="legend-status region-row">
+            <span>Region</span>
+            <select id="regionSelect" aria-label="Region"></select>
+          </label>
           <div class="legend-status">
             <span>Layer</span>
             <strong id="terrainStatus">Loading DEM + satellite</strong>
@@ -35,34 +39,14 @@
           </div>
           <label class="control-row">
             <input id="toggleStations" type="checkbox" checked />
-            <span><i class="station"></i>Mesonet stations</span>
+            <span><i class="station"></i><span id="stationNetworkLabel">Mesonet stations</span></span>
           </label>
           <label class="control-row">
             <input id="toggleCsbLayer" type="checkbox" checked />
             <span><i class="csb"></i>CSB field boundaries</span>
           </label>
-          <div class="crop-group">
-            <label class="control-row">
-              <input id="toggleCropCorn" type="checkbox" checked />
-              <span><i class="corn"></i>Corn</span>
-            </label>
-            <label class="control-row">
-              <input id="toggleCropCotton" type="checkbox" checked />
-              <span><i class="cotton"></i>Cotton</span>
-            </label>
-            <label class="control-row">
-              <input id="toggleCropPeanuts" type="checkbox" checked />
-              <span><i class="peanuts"></i>Peanuts</span>
-            </label>
-            <label class="control-row">
-              <input id="toggleCropSoybeans" type="checkbox" checked />
-              <span><i class="soybeans"></i>Soybeans</span>
-            </label>
-            <label class="control-row">
-              <input id="toggleCropPasture" type="checkbox" checked />
-              <span><i class="pasture"></i>Pasture / hay</span>
-            </label>
-          </div>
+          <!-- Per-crop toggles are generated from the active region (src/regions.js). -->
+          <div id="cropGroup" class="crop-group"></div>
           <div class="legend-divider"></div>
           <label class="control-row">
             <input id="toggleCloudLayer" type="checkbox" checked />
@@ -109,6 +93,6 @@
     </script>
     <!-- Dev: ./main.js (un-bundled, hot edits) -->
     <!-- Prod: ./dist/main.min.js (run scripts/build.sh first) -->
-    <script type="module" src="./main.js?v=api-config-1"></script>
+    <script type="module" src="./main.js?v=regions-1"></script>
   </body>
 </html>

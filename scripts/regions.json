@@ -1,0 +1,21 @@
+{
+  "_comment": "Pipeline-side region list. Keep bounds identical to src/regions.js. The first region downloads the HRRR GRIB; later regions reuse it.",
+  "regions": [
+    {
+      "id": "alabama",
+      "name": "South Alabama",
+      "bounds": { "west": -88.75, "south": 30.14, "east": -85.65, "north": 31.4 },
+      "weather_out": "data/weather/hrrr",
+      "csb_out": "data/csb-mesonet-crops.geojson",
+      "water_out": "data/water/usa-detailed-water-bodies.geojson"
+    },
+    {
+      "id": "longisland",
+      "name": "Long Island",
+      "bounds": { "west": -74.06, "south": 40.5, "east": -71.8, "north": 41.2 },
+      "weather_out": "data/regions/longisland/weather/hrrr",
+      "csb_out": "data/regions/longisland/csb-crops.geojson",
+      "water_out": "data/regions/longisland/water-bodies.geojson"
+    }
+  ]
+}

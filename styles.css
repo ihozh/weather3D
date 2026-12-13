@@ -372,3 +372,22 @@ button[aria-pressed="true"] {
     width: auto;
   }
 }
+
+.legend-status.region-row {
+  border-top: none;
+  padding-top: 0;
+}
+
+.legend-status select {
+  width: 100%;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid rgba(220, 235, 206, 0.24);
+  border-radius: 6px;
+  background: rgba(8, 16, 13, 0.76);
+  color: #f5f7ef;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}

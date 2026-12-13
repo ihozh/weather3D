@@ -11,6 +11,8 @@
 // When unset, falls back to same-origin relative paths so a single VPS that
 // serves both the frontend and the data files works out of the box.
 
+import { activeRegion } from "./regions.js";
+
 const globalScope = typeof window !== "undefined" ? window : {};
 
 function trimTrailingSlash(value) {
@@ -23,10 +25,28 @@ export const config = {
   dataBase: trimTrailingSlash(globalScope.WEATHER3D_DATA_BASE) ?? "./data",
 };
 
+function joinPath(base, path) {
+  return `${base}/${path.replace(/^\/+/, "")}`;
+}
+
+// The default region keeps the legacy weather location (WEATHER3D_API_BASE);
+// other regions live under <dataBase>/regions/<id>/weather/hrrr.
+const weatherBase = activeRegion.weatherPath
+  ? joinPath(config.dataBase, activeRegion.weatherPath)
+  : config.weatherApiBase;
+
 export function weatherUrl(path) {
-  return `${config.weatherApiBase}/${path.replace(/^\/+/, "")}`;
+  return joinPath(weatherBase, path);
 }
 
 export function dataUrl(path) {
-  return `${config.dataBase}/${path.replace(/^\/+/, "")}`;
+  return joinPath(config.dataBase, path);
+}
+
+export function csbUrl() {
+  return dataUrl(activeRegion.csbPath);
+}
+
+export function waterUrl() {
+  return dataUrl(activeRegion.waterPath);
 }

@@ -31,3 +31,6 @@ node_modules/
 
 # Local dev preview state
 .claude/launch.json
+
+# Per-region HRRR output (regenerated hourly, same as data/weather/hrrr/).
+data/regions/*/weather/

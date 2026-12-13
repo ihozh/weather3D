@@ -41,7 +41,8 @@ import {
   makeLinearCanvasTexture,
   mapProjection,
 } from "./src/utils.js";
-import { weatherUrl, dataUrl } from "./src/config.js";
+import { weatherUrl, csbUrl, waterUrl } from "./src/config.js";
+import { activeRegion, regions } from "./src/regions.js";
 
 const container = document.getElementById("terrainContainer");
 const statusText = document.getElementById("terrainStatus");
@@ -101,6 +102,7 @@ let lastFrameTime = performance.now();
 boot();
 
 async function boot() {
+  setupRegionUi();
   setupScene();
   await loadWeatherManifest();
   statusText.textContent = "Loading DEM + satellite + water";
@@ -754,7 +756,7 @@ function addWaterPlane() {
 
 async function loadDetailedWaterMask() {
   try {
-    const response = await fetch(dataUrl("water/usa-detailed-water-bodies.geojson"), { cache: "no-store" });
+    const response = await fetch(waterUrl(), { cache: "no-store" });
     if (!response.ok) throw new Error(`USA Detailed Water Bodies request failed: ${response.status}`);
     const geojson = await response.json();
     const mask = createDetailedWaterMaskTexture(geojson);
@@ -1010,7 +1012,7 @@ async function addCsbBoundaryLayer() {
   layer.name = "USDA CSB field boundaries";
 
   try {
-    const response = await fetch(dataUrl("csb-mesonet-crops.geojson"), { cache: "no-store" });
+    const response = await fetch(csbUrl(), { cache: "no-store" });
     if (!response.ok) throw new Error(`CSB GeoJSON request failed: ${response.status}`);
     const geojson = await response.json();
     const features = geojson.features ?? [];
@@ -1087,7 +1089,16 @@ async function addCsbBoundaryLayer() {
   return layer;
 }
 
+function regionCropCategory(cropName) {
+  const name = cropName.toLowerCase();
+  return activeRegion.cropCategories.find((category) =>
+    category.match.some((keyword) => name.includes(keyword)),
+  );
+}
+
 function cropBoundaryColor(cropName) {
+  const regionCategory = regionCropCategory(cropName);
+  if (regionCategory) return regionCategory.line;
   if (cropName.includes("Cotton")) return 0xf4fbff;
   if (cropName.includes("Peanuts")) return 0xffc14a;
   if (cropName.includes("Soybeans")) return 0x2ee06a;
@@ -1102,6 +1113,8 @@ function cropBoundaryColor(cropName) {
 }
 
 function cropFillColor(cropName) {
+  const regionCategory = regionCropCategory(cropName);
+  if (regionCategory) return regionCategory.fill;
   if (cropName.includes("Cotton")) return 0xbfddea;
   if (cropName.includes("Peanuts")) return 0xc6882f;
   if (cropName.includes("Soybeans")) return 0x278a45;
@@ -1116,13 +1129,7 @@ function cropFillColor(cropName) {
 }
 
 function cropCategory(cropName) {
-  const name = cropName.toLowerCase();
-  if (name.includes("corn")) return "corn";
-  if (name.includes("cotton")) return "cotton";
-  if (name.includes("peanuts")) return "peanuts";
-  if (name.includes("soybeans")) return "soybeans";
-  if (name.includes("hay") || name.includes("pasture") || name.includes("grassland")) return "pasture";
-  return "other";
+  return regionCropCategory(cropName)?.id ?? "other";
 }
 
 function collectCsbDisplayGeometry(target, geometry) {
@@ -2399,10 +2406,62 @@ function createEmptyRainTexture() {
   return texture;
 }
 
+function cropToggleInputs() {
+  return [...document.querySelectorAll("#cropGroup input[data-crop-category]")];
+}
+
+// Fill in everything in the page chrome that depends on the active region:
+// document title, region switcher, and the per-crop toggles.
+function setupRegionUi() {
+  document.title = activeRegion.title;
+  container.setAttribute("aria-label", `3D terrain model of the ${activeRegion.name} region`);
+
+  const select = document.getElementById("regionSelect");
+  if (select) {
+    select.replaceChildren(
+      ...Object.values(regions).map((entry) => {
+        const option = document.createElement("option");
+        option.value = entry.id;
+        option.textContent = entry.name;
+        option.selected = entry.id === activeRegion.id;
+        return option;
+      }),
+    );
+    select.addEventListener("change", () => {
+      const url = new URL(window.location.href);
+      url.searchParams.set("region", select.value);
+      window.location.assign(url);
+    });
+  }
+
+  const stationLabel = document.getElementById("stationNetworkLabel");
+  if (stationLabel) stationLabel.textContent = `${activeRegion.stationNetwork} stations`;
+
+  const cropGroup = document.getElementById("cropGroup");
+  if (cropGroup) {
+    cropGroup.replaceChildren(
+      ...activeRegion.cropCategories.map((category) => {
+        const row = document.createElement("label");
+        row.className = "control-row";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = true;
+        input.dataset.cropCategory = category.id;
+        const text = document.createElement("span");
+        const swatch = document.createElement("i");
+        swatch.style.background = category.swatch;
+        text.append(swatch, category.label);
+        row.append(input, text);
+        return row;
+      }),
+    );
+  }
+}
+
 function addScaleLabels() {
   const label = document.querySelector(".map-label") || document.createElement("div");
   label.className = "map-label";
-  label.textContent = `South Alabama Mesonet coordinates | ${mesonetStations.length} stations`;
+  label.textContent = `${activeRegion.stationNetwork} coordinates | ${mesonetStations.length} stations`;
   document.body.appendChild(label);
 }
 
@@ -2430,7 +2489,7 @@ function bindControls() {
   });
 
   document.getElementById("viewLow").addEventListener("click", () => {
-    setCamera([-76, 20, 36], [-66, 2, -16], [0, 1, 0]);
+    setCamera(activeRegion.lowView.position, activeRegion.lowView.target, [0, 1, 0]);
     scheduleDetailPatchCheck();
   });
 
@@ -2485,8 +2544,8 @@ function bindControls() {
     scheduleRainLayerRebuild();
   });
 
-  ["toggleCropCorn", "toggleCropCotton", "toggleCropPeanuts", "toggleCropSoybeans", "toggleCropPasture"].forEach((id) => {
-    document.getElementById(id).addEventListener("change", () => {
+  cropToggleInputs().forEach((input) => {
+    input.addEventListener("change", () => {
       updateCropLayerVisibility();
     });
   });
@@ -2684,15 +2743,9 @@ function weatherFrameDurationSeconds() {
 function updateCropLayerVisibility() {
   if (!csbLayer) return;
   const enabled = new Set(
-    [
-      ["corn", "toggleCropCorn"],
-      ["cotton", "toggleCropCotton"],
-      ["peanuts", "toggleCropPeanuts"],
-      ["soybeans", "toggleCropSoybeans"],
-      ["pasture", "toggleCropPasture"],
-    ]
-      .filter(([, id]) => document.getElementById(id)?.checked)
-      .map(([category]) => category),
+    cropToggleInputs()
+      .filter((input) => input.checked)
+      .map((input) => input.dataset.cropCategory),
   );
 
   csbLayer.children.forEach((child) => {

@@ -23,6 +23,14 @@ aws "${AWS_ARGS[@]}" s3 sync . "s3://${R2_BUCKET}/" \
   --include "data/weather/hrrr/cloud-particles.json" \
   --include "data/weather/hrrr/volume/*" \
   --include "data/weather/hrrr/wind-volume/*" \
+  --include "src/*" \
+  --include "data/regions/*/csb-crops.geojson" \
+  --include "data/regions/*/water-bodies.geojson" \
+  --include "data/regions/*/weather/hrrr/latest.json" \
+  --include "data/regions/*/weather/hrrr/*/manifest.json" \
+  --include "data/regions/*/weather/hrrr/rain-preview.json" \
+  --include "data/regions/*/weather/hrrr/volume/*" \
+  --include "data/regions/*/weather/hrrr/wind-volume/*" \
   --cache-control "public, max-age=300"
 
 aws "${AWS_ARGS[@]}" s3 cp "data/weather/hrrr/latest.json" "s3://${R2_BUCKET}/data/weather/hrrr/latest.json" \

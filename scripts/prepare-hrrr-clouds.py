@@ -10,6 +10,7 @@ server job. Use --dry-run to validate the request without network access.
 from __future__ import annotations
 
 import argparse
+import math
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -327,34 +328,137 @@ def pack_grib_frame(grib_path: Path, frame: dict, manifest: dict, out_root: Path
             dataset.close()
 
 
+# The HRRR grid is Lambert conformal, so its rows/columns are rotated against
+# true north (about 6 degrees over South Alabama, 15 over Long Island). The
+# frontend maps a volume straight onto the region's lon/lat rectangle, so every
+# frame is resampled onto a regular lon/lat grid of roughly native resolution.
+TARGET_CELL_KM = 3.0
+# Native cells are read from a slightly larger box so every target cell has a
+# real neighbour on all sides.
+CROP_MARGIN_DEG = 0.3
+
+
+def padded_region(region: dict[str, float]) -> dict[str, float]:
+    return {
+        "west": region["west"] - CROP_MARGIN_DEG,
+        "south": region["south"] - CROP_MARGIN_DEG,
+        "east": region["east"] + CROP_MARGIN_DEG,
+        "north": region["north"] + CROP_MARGIN_DEG,
+    }
+
+
+def target_grid(region: dict[str, float]) -> tuple[Any, Any]:
+    """Cell-centre lon/lat of the output grid; rows run south to north."""
+    import numpy as np
+
+    mid_lat = math.radians((region["south"] + region["north"]) / 2)
+    width_km = (region["east"] - region["west"]) * 111.32 * math.cos(mid_lat)
+    height_km = (region["north"] - region["south"]) * 110.57
+    nx = max(2, round(width_km / TARGET_CELL_KM))
+    ny = max(2, round(height_km / TARGET_CELL_KM))
+    lon = region["west"] + (np.arange(nx) + 0.5) * (region["east"] - region["west"]) / nx
+    lat = region["south"] + (np.arange(ny) + 0.5) * (region["north"] - region["south"]) / ny
+    return np.meshgrid(lon, lat)
+
+
+def nearest_source_index(source_lat: Any, source_lon: Any, target_lat: Any, target_lon: Any) -> Any:
+    """Flat index of the nearest native cell for every target cell."""
+    import numpy as np
+
+    cos_lat = math.cos(math.radians(float(np.mean(target_lat))))
+    sx = (source_lon.ravel() * cos_lat).astype("float32")
+    sy = source_lat.ravel().astype("float32")
+    tx = (target_lon.ravel() * cos_lat).astype("float32")
+    ty = target_lat.ravel().astype("float32")
+
+    nearest = np.empty(tx.size, dtype=np.int64)
+    step = 512  # bounds the temporary distance matrix
+    for start in range(0, tx.size, step):
+        stop = start + step
+        distance = (tx[start:stop, None] - sx[None, :]) ** 2 + (ty[start:stop, None] - sy[None, :]) ** 2
+        nearest[start:stop] = np.argmin(distance, axis=1)
+    return nearest
+
+
+def grid_rotation(data_array: Any, source_lon: Any) -> Optional[Any]:
+    """Angle (radians) between grid-relative and earth-relative winds per cell.
+
+    Returns None when the GRIB already stores earth-relative components or is
+    not on a Lambert conformal grid.
+    """
+    import numpy as np
+
+    attrs = data_array.attrs
+    if int(attrs.get("GRIB_uvRelativeToGrid", 0)) != 1:
+        return None
+    if str(attrs.get("GRIB_gridType", "")).lower() != "lambert":
+        return None
+
+    lat1 = math.radians(float(attrs.get("GRIB_Latin1InDegrees", 38.5)))
+    lat2 = math.radians(float(attrs.get("GRIB_Latin2InDegrees", 38.5)))
+    if abs(lat1 - lat2) < 1e-9:
+        cone = math.sin(lat1)
+    else:
+        cone = math.log(math.cos(lat1) / math.cos(lat2)) / math.log(
+            math.tan(math.pi / 4 + lat2 / 2) / math.tan(math.pi / 4 + lat1 / 2)
+        )
+    central_lon = float(attrs.get("GRIB_LoVInDegrees", 262.5))
+    delta = ((source_lon - central_lon + 180.0) % 360.0) - 180.0
+    return np.radians(cone * delta)
+
+
 def extract_frame_arrays(datasets: list[Any], region: dict[str, float]) -> tuple[dict, dict, dict]:
     import numpy as np
 
-    arrays = {}
+    native = {}
     coords = None
+    rotation = None
+    crop_region = padded_region(region)
 
     for canonical_name, spec in VARIABLES.items():
         data_array = find_data_array(datasets, spec["aliases"])
         if data_array is None:
             continue
 
-        cropped = crop_data_array(data_array, region)
+        cropped = crop_data_array(data_array, crop_region)
         normalized = normalize_data_array(cropped)
-        values = np.nan_to_num(normalized.values, nan=0.0, posinf=0.0, neginf=0.0)
-        arrays[canonical_name] = values.astype("float16")
+        native[canonical_name] = np.nan_to_num(
+            normalized.values.astype("float32"), nan=0.0, posinf=0.0, neginf=0.0
+        )
 
         if coords is None:
             coords = extract_coords(normalized)
+        if canonical_name == "u_wind":
+            rotation = grid_rotation(data_array, extract_coords(normalized)["longitude"])
 
-    if not arrays:
+    if not native:
         raise SystemExit("No requested HRRR variables were found in the GRIB file.")
     if coords is None:
         raise SystemExit("Unable to extract coordinates from cropped HRRR frame.")
 
+    # Turn grid-relative winds into true east/north components before the
+    # grid itself is straightened out.
+    if rotation is not None and "u_wind" in native and "v_wind" in native:
+        u_grid, v_grid = native["u_wind"], native["v_wind"]
+        cos_a, sin_a = np.cos(rotation), np.sin(rotation)
+        native["u_wind"] = u_grid * cos_a + v_grid * sin_a
+        native["v_wind"] = -u_grid * sin_a + v_grid * cos_a
+
+    target_lon, target_lat = target_grid(region)
+    nearest = nearest_source_index(coords["latitude"], coords["longitude"], target_lat, target_lon)
+
+    arrays = {}
+    for canonical_name, values in native.items():
+        flat = values.reshape(values.shape[0], -1)
+        arrays[canonical_name] = flat[:, nearest].reshape(values.shape[0], *target_lat.shape).astype("float16")
+
+    coords = {"latitude": target_lat, "longitude": target_lon, "levels": coords["levels"]}
     dims = {
         "z": int(coords["levels"].shape[0]),
-        "y": int(coords["latitude"].shape[-2]),
-        "x": int(coords["latitude"].shape[-1]),
+        "y": int(target_lat.shape[0]),
+        "x": int(target_lat.shape[1]),
+        "grid": "regular_lonlat",
+        "winds": "earth_relative" if rotation is not None else "as_stored",
         "variables_found": sorted(arrays.keys()),
         "variables_missing": sorted(set(VARIABLES) - set(arrays)),
     }
