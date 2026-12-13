@@ -99,10 +99,9 @@ let rainPreview = null;
 let rainLayerRebuildTimer = 0;
 let lastFrameTime = performance.now();
 
-// `?clouds=half` raymarches the cloud volume into a half-resolution buffer
-// and composites it back over the scene (a quarter of the pixels to march).
-// Without the parameter the clouds are drawn directly at full resolution.
-const halfResClouds = new URLSearchParams(window.location.search).get("clouds") === "half";
+// The cloud volume is raymarched into a half-resolution buffer and composited
+// back over the scene: a quarter of the pixels to march, and clouds are soft
+// enough that the upscale is not noticeable.
 const CLOUD_LAYER = 1;
 let cloudHalfRes = null;
 
@@ -1567,7 +1566,7 @@ function addVolumeCloud(group, volume) {
   mesh.renderOrder = 8;
   mesh.visible = !volume.empty;
   group.add(mesh);
-  if (halfResClouds) setupHalfResClouds(group, mesh);
+  setupHalfResClouds(group, mesh);
 }
 
 // Half-resolution clouds: the cloud box moves to its own layer so the main
