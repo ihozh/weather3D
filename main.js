@@ -41,7 +41,8 @@ import {
   makeLinearCanvasTexture,
   mapProjection,
 } from "./src/utils.js";
-import { weatherUrl, csbUrl, waterUrl } from "./src/config.js";
+import { weatherUrl, csbUrl, csbMeshUrl, waterUrl, waterMaskUrl } from "./src/config.js";
+import { buildCsbMesh, decodeCsbMesh, expandCsbGroup } from "./src/csb-geometry.js";
 import { activeRegion, regions } from "./src/regions.js";
 
 const container = document.getElementById("terrainContainer");
@@ -285,6 +286,11 @@ function setupScene() {
   controls.minDistance = 16;
   controls.maxPolarAngle = Math.PI * 0.47;
   controls.addEventListener("change", clampCameraToTerrain);
+  // "change" also fires while damping glides the camera after release.
+  controls.addEventListener("change", markInteraction);
+  ["pointerdown", "pointermove", "wheel", "keydown", "input", "touchstart"].forEach((type) => {
+    window.addEventListener(type, markInteraction, { passive: true });
+  });
 
   addSkyDome();
 
@@ -791,14 +797,47 @@ function addWaterPlane() {
   scene.add(water);
 }
 
+// `?waterMask=rebuild` ignores the prebuilt mask, regenerates it from the
+// water GeoJSON + DEM, and leaves it in the page for
+// scripts/build-water-mask.sh to save.
+const rebuildWaterMask = new URLSearchParams(window.location.search).get("waterMask") === "rebuild";
+
 async function loadDetailedWaterMask() {
+  if (!rebuildWaterMask) {
+    try {
+      const image = await loadImageWithTimeout(waterMaskUrl(), 20000);
+      const texture = new THREE.Texture(image);
+      texture.colorSpace = THREE.NoColorSpace;
+      texture.wrapS = THREE.ClampToEdgeWrapping;
+      texture.wrapT = THREE.ClampToEdgeWrapping;
+      texture.minFilter = THREE.LinearFilter;
+      texture.magFilter = THREE.LinearFilter;
+      texture.needsUpdate = true;
+      vectorWaterMaskTexture = texture;
+      vectorWaterRoughnessTexture = texture;
+      return;
+    } catch (error) {
+      console.warn("Prebuilt water mask unavailable; building it from GeoJSON.", error);
+    }
+  }
+
   try {
     const response = await fetch(waterUrl());
     if (!response.ok) throw new Error(`USA Detailed Water Bodies request failed: ${response.status}`);
     const geojson = await response.json();
-    const mask = createDetailedWaterMaskTexture(geojson);
-    vectorWaterMaskTexture = mask.alphaMap;
-    vectorWaterRoughnessTexture = mask.roughnessMap;
+    const canvas = createDetailedWaterMaskCanvas(geojson);
+    const texture = makeLinearCanvasTexture(canvas);
+    vectorWaterMaskTexture = texture;
+    vectorWaterRoughnessTexture = texture;
+
+    // Never export a mask made from the procedural fallback terrain.
+    if (rebuildWaterMask && terrainSampler?.source !== "fallback") {
+      const holder = document.createElement("script");
+      holder.type = "application/json";
+      holder.id = "waterMaskExport";
+      holder.textContent = canvas.toDataURL("image/png");
+      document.body.appendChild(holder);
+    }
   } catch (error) {
     console.warn("USA Detailed Water Bodies mask unavailable.", error);
   }
@@ -817,7 +856,10 @@ function isSwampFeature(feature) {
   return ftype.includes("Swamp") || ftype.includes("Marsh");
 }
 
-function createDetailedWaterMaskTexture(geojson) {
+// One opaque image carries both masks: red = water mask, green = roughness.
+// (clearcoatMap reads red, the roughness maps read green, and
+// specularIntensityMap reads alpha, which is 255 everywhere.)
+function createDetailedWaterMaskCanvas(geojson) {
   const width = 2048;
   const height = Math.round(width * ((region.north - region.south) / (region.east - region.west)));
   const inlandSmoothCanvas = document.createElement("canvas");
@@ -870,10 +912,7 @@ function createDetailedWaterMaskTexture(geojson) {
     roughnessCanvas,
   });
 
-  return {
-    alphaMap: makeLinearCanvasTexture(alphaCanvas),
-    roughnessMap: makeLinearCanvasTexture(roughnessCanvas),
-  };
+  return roughnessCanvas;
 }
 
 function buildWaterMaterialMasks({
@@ -900,9 +939,9 @@ function buildWaterMaterialMasks({
     const materialWater = clamp(coastal * 0.78 + smoothInland * 0.78 + roughInland * 0.55, 0, 1);
     const roughness = Math.round(THREE.MathUtils.lerp(236, 58, materialWater));
 
-    roughnessImage.data[i] = roughness;
+    roughnessImage.data[i] = waterData[i];
     roughnessImage.data[i + 1] = roughness;
-    roughnessImage.data[i + 2] = roughness;
+    roughnessImage.data[i + 2] = 0;
     roughnessImage.data[i + 3] = 255;
   }
 
@@ -1044,82 +1083,94 @@ function addMesonetStations() {
   return group;
 }
 
+// Field mesh data: the prebuilt binary when the region has one, otherwise
+// computed here from the GeoJSON with the very same code that prebuilds it.
+async function loadCsbMesh() {
+  try {
+    const response = await fetch(csbMeshUrl());
+    if (!response.ok) throw new Error(`CSB mesh request failed: ${response.status}`);
+    return decodeCsbMesh(await response.arrayBuffer());
+  } catch (error) {
+    console.warn("Prebuilt CSB mesh unavailable; building it from GeoJSON.", error);
+  }
+
+  const response = await fetch(csbUrl());
+  if (!response.ok) throw new Error(`CSB GeoJSON request failed: ${response.status}`);
+  const geojson = await response.json();
+  return buildCsbMesh(
+    geojson.features ?? [],
+    {
+      bounds: region,
+      terrainWidth,
+      terrainDepth,
+      simplifyStep: csbSimplifyStep,
+      minPointDistance: csbMinPointDistance,
+      // Fields outside the region's crop categories are never shown.
+      includeCrop: (cropName) => cropCategory(cropName) !== "other",
+    },
+    THREE,
+  );
+}
+
 async function addCsbBoundaryLayer() {
   const layer = new THREE.Group();
   layer.name = "USDA CSB field boundaries";
 
   try {
-    const response = await fetch(csbUrl());
-    if (!response.ok) throw new Error(`CSB GeoJSON request failed: ${response.status}`);
-    const geojson = await response.json();
-    const features = geojson.features ?? [];
+    const mesh = await loadCsbMesh();
+    // A mesh prebuilt for another terrain size only needs a linear rescale.
+    const scaleX = terrainWidth / mesh.terrain.width;
+    const scaleZ = terrainDepth / mesh.terrain.depth;
 
-    const geometryByCrop = new Map();
+    mesh.groups.forEach((group) => {
+      const cropName = group.crop;
+      const { positions, indices, segments } = expandCsbGroup(group, scaleX, scaleZ);
+      const cropGroup = new THREE.Group();
+      cropGroup.name = `CSB ${cropName}`;
+      cropGroup.userData.cropCategory = cropCategory(cropName);
 
-    features.forEach((feature) => {
-      const geometry = feature.geometry;
-      if (!geometry) return;
-      const cropName = feature.properties?.crop_name ?? "Unknown";
-      // Fields outside the region's crop categories are never shown, so do
-      // not spend time triangulating them.
-      if (cropCategory(cropName) === "other") return;
-      if (!geometryByCrop.has(cropName)) {
-        geometryByCrop.set(cropName, { segments: [], shapes: [] });
+      if (indices.length > 0) {
+        const fillGeometry = new THREE.BufferGeometry();
+        fillGeometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+        fillGeometry.setIndex(new THREE.BufferAttribute(indices, 1));
+        cropGroup.add(
+          new THREE.Mesh(
+            fillGeometry,
+            new THREE.MeshBasicMaterial({
+              color: cropFillColor(cropName),
+              transparent: true,
+              opacity: 0.36,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+              polygonOffset: true,
+              polygonOffsetFactor: -2,
+              polygonOffsetUnits: -2,
+            }),
+          ),
+        );
       }
-      collectCsbDisplayGeometry(geometryByCrop.get(cropName), geometry);
+
+      if (segments.length > 0) {
+        const lineGeometry = new THREE.BufferGeometry();
+        lineGeometry.setAttribute("position", new THREE.BufferAttribute(segments, 3));
+        cropGroup.add(
+          new THREE.LineSegments(
+            lineGeometry,
+            new THREE.LineBasicMaterial({
+              color: cropBoundaryColor(cropName),
+              transparent: true,
+              opacity: 1,
+              depthTest: false,
+            }),
+          ),
+        );
+      }
+
+      cropGroup.position.y = 0.38;
+      layer.add(cropGroup);
     });
 
-    if (geometryByCrop.size > 0) {
-      geometryByCrop.forEach(({ segments, shapes }, cropName) => {
-        const cropGroup = new THREE.Group();
-        cropGroup.name = `CSB ${cropName}`;
-        cropGroup.userData.cropCategory = cropCategory(cropName);
-
-        if (shapes.length > 0) {
-          const fillGeometry = new THREE.ShapeGeometry(shapes);
-          fillGeometry.rotateX(Math.PI / 2);
-          cropGroup.add(
-            new THREE.Mesh(
-              fillGeometry,
-              new THREE.MeshBasicMaterial({
-                color: cropFillColor(cropName),
-                transparent: true,
-                opacity: 0.36,
-                side: THREE.DoubleSide,
-                depthWrite: false,
-                polygonOffset: true,
-                polygonOffsetFactor: -2,
-                polygonOffsetUnits: -2,
-              }),
-            ),
-          );
-        }
-
-        if (segments.length > 0) {
-          const lineGeometry = new THREE.BufferGeometry();
-          lineGeometry.setAttribute(
-            "position",
-            new THREE.Float32BufferAttribute(segments, 3),
-          );
-          cropGroup.add(
-            new THREE.LineSegments(
-              lineGeometry,
-              new THREE.LineBasicMaterial({
-                color: cropBoundaryColor(cropName),
-                transparent: true,
-                opacity: 1,
-                depthTest: false,
-              }),
-            ),
-          );
-        }
-
-        cropGroup.position.y = 0.38;
-        layer.add(cropGroup);
-      });
-    } else {
-      layer.userData.empty = true;
-    }
+    if (mesh.groups.length === 0) layer.userData.empty = true;
   } catch (error) {
     console.warn("CSB boundary layer failed.", error);
     layer.userData.error = error.message;
@@ -1170,75 +1221,6 @@ function cropFillColor(cropName) {
 
 function cropCategory(cropName) {
   return regionCropCategory(cropName)?.id ?? "other";
-}
-
-function collectCsbDisplayGeometry(target, geometry) {
-  if (geometry.type === "Polygon") {
-    geometry.coordinates.forEach((ring) => {
-      collectCsbRing(target, ring);
-    });
-  }
-
-  if (geometry.type === "MultiPolygon") {
-    geometry.coordinates.forEach((polygon) => {
-      polygon.forEach((ring) => {
-        collectCsbRing(target, ring);
-      });
-    });
-  }
-}
-
-function collectCsbRing(target, ring) {
-  const simplifiedRing = simplifyLonLatRing(ring);
-  if (simplifiedRing.length < 4) return null;
-
-  for (let i = 0; i < simplifiedRing.length - 1; i += 1) {
-    const [lonA, latA] = simplifiedRing[i];
-    const [lonB, latB] = simplifiedRing[i + 1];
-    const a = mapProjection.toWorld(lonA, latA, { includeHeight: false });
-    const b = mapProjection.toWorld(lonB, latB, { includeHeight: false });
-    target.segments.push(a.x, 0, a.z, b.x, 0, b.z);
-  }
-
-  const points = simplifiedRing.slice(0, -1).map(([lon, lat]) => {
-    const p = mapProjection.toWorld(lon, lat, { includeHeight: false });
-    return new THREE.Vector2(p.x, p.z);
-  });
-  target.shapes.push(new THREE.Shape(points));
-}
-
-function simplifyLonLatRing(ring) {
-  if (ring.length <= csbSimplifyStep + 2) return ring;
-
-  const sampled = ring.filter((_, index) => index % csbSimplifyStep === 0);
-  const lastPoint = ring[ring.length - 1];
-  const firstPoint = sampled[0];
-
-  if (
-    firstPoint &&
-    (lastPoint[0] !== firstPoint[0] || lastPoint[1] !== firstPoint[1])
-  ) {
-    sampled.push(lastPoint);
-  }
-
-  const simplified = [];
-  let previousWorld = null;
-
-  sampled.forEach(([lon, lat], index) => {
-    const world = mapProjection.toWorld(lon, lat, { includeHeight: false });
-    if (
-      index === 0 ||
-      index === sampled.length - 1 ||
-      !previousWorld ||
-      Math.hypot(world.x - previousWorld.x, world.z - previousWorld.z) >= csbMinPointDistance
-    ) {
-      simplified.push([lon, lat]);
-      previousWorld = world;
-    }
-  });
-
-  if (simplified.length < 4) return ring;
-  return simplified;
 }
 
 function createStationLabel(name, status) {
@@ -3224,8 +3206,22 @@ function resize() {
   updateDirectionLabels();
 }
 
+// While nobody is interacting the scene only drifts slowly, so draw it at
+// about 30 fps; any input brings back the display's full rate at once.
+const IDLE_AFTER_MS = 1500;
+const IDLE_FRAME_MS = 1000 / 30;
+let lastInteractionTime = performance.now();
+
+function markInteraction() {
+  lastInteractionTime = performance.now();
+}
+
 function animate() {
+  requestAnimationFrame(animate);
   const now = performance.now();
+  // The 2 ms slack keeps a 60 Hz display on every second frame despite
+  // timer jitter.
+  if (now - lastInteractionTime > IDLE_AFTER_MS && now - lastFrameTime < IDLE_FRAME_MS - 2) return;
   const delta = (now - lastFrameTime) / 1000;
   lastFrameTime = now;
   updateAtmosphere((now - cloudAnimationStart) / 1000);
@@ -3248,7 +3244,6 @@ function animate() {
   } else {
     renderer.render(scene, camera);
   }
-  requestAnimationFrame(animate);
 }
 
 function updateDirectionLabels() {

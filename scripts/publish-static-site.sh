@@ -24,6 +24,10 @@ aws "${AWS_ARGS[@]}" s3 sync . "s3://${R2_BUCKET}/" \
   --include "data/weather/hrrr/volume/*" \
   --include "data/weather/hrrr/wind-volume/*" \
   --include "src/*" \
+  --include "data/csb-mesonet-crops.mesh.bin" \
+  --include "data/water/water-mask.png" \
+  --include "data/regions/*/csb-crops.mesh.bin" \
+  --include "data/regions/*/water-mask.png" \
   --include "data/regions/*/csb-crops.geojson" \
   --include "data/regions/*/water-bodies.geojson" \
   --include "data/regions/*/weather/hrrr/latest.json" \

@@ -50,3 +50,11 @@ export function csbUrl() {
 export function waterUrl() {
   return dataUrl(activeRegion.waterPath);
 }
+
+export function csbMeshUrl() {
+  return dataUrl(activeRegion.csbMeshPath);
+}
+
+export function waterMaskUrl() {
+  return dataUrl(activeRegion.waterMaskPath);
+}

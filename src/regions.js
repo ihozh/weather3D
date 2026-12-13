@@ -45,7 +45,11 @@ export const regions = {
     // default location (WEATHER3D_API_BASE, i.e. data/weather/hrrr).
     weatherPath: null,
     csbPath: "csb-mesonet-crops.geojson",
+    // Prebuilt from csbPath by scripts/build-csb-mesh.mjs.
+    csbMeshPath: "csb-mesonet-crops.mesh.bin",
     waterPath: "water/usa-detailed-water-bodies.geojson",
+    // Prebuilt from waterPath + DEM by scripts/build-water-mask.sh.
+    waterMaskPath: "water/water-mask.png",
     cropCategories: crops("corn", "cotton", "peanuts", "soybeans", "pasture"),
     lowView: { position: [-76, 20, 29], target: [-66, 2, -23] },
     stations: [
@@ -82,7 +86,9 @@ export const regions = {
     terrainDepth: 94,
     weatherPath: "regions/longisland/weather/hrrr",
     csbPath: "regions/longisland/csb-crops.geojson",
+    csbMeshPath: "regions/longisland/csb-crops.mesh.bin",
     waterPath: "regions/longisland/water-bodies.geojson",
+    waterMaskPath: "regions/longisland/water-mask.png",
     cropCategories: crops("corn", "potatoes", "rye", "orchard", "pasture"),
     // Low oblique view over the North Fork farmland.
     lowView: { position: [34, 20, 36], target: [44, 2, -16] },

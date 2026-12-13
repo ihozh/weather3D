@@ -8,6 +8,7 @@
     "dev": "python3 -m http.server 4173"
   },
   "devDependencies": {
-    "esbuild": "^0.23.1"
+    "esbuild": "^0.23.1",
+    "three": "^0.164.1"
   }
 }

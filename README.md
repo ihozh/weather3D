@@ -38,7 +38,15 @@ commit them:
 .venv/bin/python -m pip install geopandas pyogrio   # one-off, local only
 .venv/bin/python scripts/prepare-region-csb.py --region <id>
 node scripts/fetch-usa-detailed-water.mjs <id>
+npm install                                # three.js, for the mesh builder
+node scripts/build-csb-mesh.mjs <id>       # pre-triangulated field mesh
+scripts/build-water-mask.sh <id>           # prebuilt water mask (needs Chrome)
 ```
+
+The last two are what browsers actually load (`*.mesh.bin`, `water-mask.png`).
+They are derived files: rebuild them whenever the region's bounds, terrain
+size, crop categories or source GeoJSON change. If one is missing the page
+falls back to building it from the GeoJSON at load time, which is slower.
 
 `scripts/build-latest-weather.sh` builds the hourly HRRR assets for every
 region in `scripts/regions.json` from a single GRIB download and decode. Frames are
