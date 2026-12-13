@@ -2524,14 +2524,6 @@ function bindControls() {
     }
   });
 
-  document.getElementById("cloudDensity").addEventListener("input", (event) => {
-    setCloudUniform("density", Number(event.target.value));
-  });
-
-  document.getElementById("cloudThreshold").addEventListener("input", (event) => {
-    setCloudUniform("threshold", Number(event.target.value));
-  });
-
   weatherTimeSlider?.addEventListener("input", (event) => {
     if (!weatherFrameTimes) return;
     const slider = event.target;
@@ -2578,11 +2570,6 @@ function disposeObjectTree(root) {
       object.material?.dispose?.();
     }
   });
-}
-
-function setCloudUniform(name, value) {
-  if (!cloudVolumeMaterial?.uniforms?.[name]) return;
-  cloudVolumeMaterial.uniforms[name].value = value;
 }
 
 function createEmptyCloudWindProfile() {
