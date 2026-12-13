@@ -1046,38 +1046,47 @@ function addRegionFrame() {
   );
 }
 
+// Stations are drawn in three calls however many there are: instanced
+// markers, instanced masts, and every name label from one atlas texture.
 function addMesonetStations() {
   const group = new THREE.Group();
+  const placed = mesonetStations.map((station) => ({
+    station,
+    p: mapProjection.toWorld(station.lon, station.lat),
+  }));
+  const matrix = new THREE.Matrix4();
 
-  mesonetStations.forEach((station) => {
-    const p = mapProjection.toWorld(station.lon, station.lat);
-    const marker =
-      station.status === "archive"
-        ? new THREE.Mesh(
-            new THREE.ConeGeometry(1.15, 2.6, 3),
-            new THREE.MeshStandardMaterial({ color: 0xff4d3d }),
-          )
-        : new THREE.Mesh(
-            new THREE.SphereGeometry(1.05, 18, 12),
-            new THREE.MeshStandardMaterial({ color: 0x2f86ff }),
-          );
-
-    marker.position.set(p.x, p.y + 1.5, p.z);
-    marker.castShadow = true;
-    group.add(marker);
-
-    const mast = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.12, 0.18, 5.5, 10),
-      new THREE.MeshStandardMaterial({ color: 0xf4d35e }),
+  const addInstances = (items, geometry, color, yOffset) => {
+    if (items.length === 0) return;
+    const mesh = new THREE.InstancedMesh(
+      geometry,
+      new THREE.MeshStandardMaterial({ color }),
+      items.length,
     );
-    mast.position.set(p.x, p.y + 3.1, p.z);
-    mast.castShadow = true;
-    group.add(mast);
+    items.forEach(({ p }, index) => {
+      mesh.setMatrixAt(index, matrix.makeTranslation(p.x, p.y + yOffset, p.z));
+    });
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.computeBoundingSphere();
+    mesh.castShadow = true;
+    group.add(mesh);
+  };
 
-    const label = createStationLabel(station.name, station.status);
-    label.position.set(p.x, p.y + 7.1, p.z);
-    group.add(label);
-  });
+  addInstances(
+    placed.filter(({ station }) => station.status === "archive"),
+    new THREE.ConeGeometry(1.15, 2.6, 3),
+    0xff4d3d,
+    1.5,
+  );
+  addInstances(
+    placed.filter(({ station }) => station.status !== "archive"),
+    new THREE.SphereGeometry(1.05, 18, 12),
+    0x2f86ff,
+    1.5,
+  );
+  addInstances(placed, new THREE.CylinderGeometry(0.12, 0.18, 5.5, 10), 0xf4d35e, 3.1);
+
+  if (placed.length > 0) group.add(createStationLabels(placed));
 
   scene.add(group);
   return group;
@@ -1223,31 +1232,121 @@ function cropCategory(cropName) {
   return regionCropCategory(cropName)?.id ?? "other";
 }
 
-function createStationLabel(name, status) {
+const STATION_LABEL_WIDTH = 384;
+const STATION_LABEL_HEIGHT = 96;
+
+// All station names share one atlas (one row each) and one instanced,
+// camera-facing quad, so the labels cost a single draw call.
+function createStationLabels(placed) {
+  const count = placed.length;
   const canvas = document.createElement("canvas");
-  canvas.width = 384;
-  canvas.height = 96;
+  canvas.width = STATION_LABEL_WIDTH;
+  canvas.height = STATION_LABEL_HEIGHT * count;
   const context = canvas.getContext("2d");
   context.font = "700 32px Inter, Arial, sans-serif";
   context.textAlign = "center";
   context.textBaseline = "middle";
   context.lineWidth = 8;
   context.strokeStyle = "rgba(0, 0, 0, 0.82)";
-  context.fillStyle = status === "archive" ? "#ffded8" : "#e7f2ff";
-  context.strokeText(name, canvas.width / 2, canvas.height / 2);
-  context.fillText(name, canvas.width / 2, canvas.height / 2);
+  placed.forEach(({ station }, row) => {
+    const y = STATION_LABEL_HEIGHT * (row + 0.5);
+    context.fillStyle = station.status === "archive" ? "#ffded8" : "#e7f2ff";
+    context.strokeText(station.name, canvas.width / 2, y);
+    context.fillText(station.name, canvas.width / 2, y);
+  });
 
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
-  const sprite = new THREE.Sprite(
-    new THREE.SpriteMaterial({
-      map: texture,
-      transparent: true,
-      depthTest: false,
-    }),
-  );
-  sprite.scale.set(18, 4.5, 1);
-  return sprite;
+
+  const centers = placed.map(({ p }) => new THREE.Vector3(p.x, p.y + 7.1, p.z));
+  const order = centers.map((_, index) => index);
+  const centerAttribute = new THREE.InstancedBufferAttribute(new Float32Array(count * 3), 3);
+  const rowAttribute = new THREE.InstancedBufferAttribute(new Float32Array(count), 1);
+  const writeOrder = () => {
+    order.forEach((station, slot) => {
+      centerAttribute.setXYZ(slot, centers[station].x, centers[station].y, centers[station].z);
+      // The canvas is flipped on upload, so row 0 is the top of the atlas.
+      rowAttribute.setX(slot, count - 1 - station);
+    });
+    centerAttribute.needsUpdate = true;
+    rowAttribute.needsUpdate = true;
+  };
+  writeOrder();
+
+  const quad = new THREE.PlaneGeometry(1, 1);
+  const geometry = new THREE.InstancedBufferGeometry();
+  geometry.setIndex(quad.index);
+  geometry.setAttribute("position", quad.getAttribute("position"));
+  geometry.setAttribute("uv", quad.getAttribute("uv"));
+  geometry.setAttribute("labelCenter", centerAttribute);
+  geometry.setAttribute("labelRow", rowAttribute);
+  geometry.instanceCount = count;
+
+  const material = new THREE.ShaderMaterial({
+    uniforms: THREE.UniformsUtils.merge([
+      THREE.UniformsLib.fog,
+      {
+        map: { value: null },
+        labelScale: { value: new THREE.Vector2(18, 4.5) },
+        labelRows: { value: count },
+      },
+    ]),
+    vertexShader: `
+      attribute vec3 labelCenter;
+      attribute float labelRow;
+      uniform vec2 labelScale;
+      uniform float labelRows;
+      varying vec2 vLabelUv;
+      #include <common>
+      #include <fog_pars_vertex>
+      void main() {
+        vLabelUv = vec2(uv.x, (labelRow + uv.y) / labelRows);
+        vec4 mvPosition = modelViewMatrix * vec4(labelCenter, 1.0);
+        mvPosition.xy += position.xy * labelScale;
+        gl_Position = projectionMatrix * mvPosition;
+        #include <fog_vertex>
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D map;
+      varying vec2 vLabelUv;
+      #include <common>
+      #include <fog_pars_fragment>
+      void main() {
+        gl_FragColor = texture2D(map, vLabelUv);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+        #include <fog_fragment>
+      }
+    `,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    fog: true,
+  });
+  material.uniforms.map.value = texture;
+
+  const labels = new THREE.Mesh(geometry, material);
+  labels.frustumCulled = false;
+  // After the field layers (also drawn without depth test), before the clouds.
+  labels.renderOrder = 1;
+
+  // Overlapping labels blend correctly only when drawn far to near.
+  const view = new THREE.Vector3();
+  const depths = new Float32Array(count);
+  labels.onBeforeRender = (_renderer, _scene, camera) => {
+    centers.forEach((center, index) => {
+      depths[index] = view.copy(center).applyMatrix4(camera.matrixWorldInverse).z;
+    });
+    let sorted = true;
+    for (let slot = 1; slot < count && sorted; slot += 1) {
+      sorted = depths[order[slot - 1]] <= depths[order[slot]];
+    }
+    if (sorted) return;
+    order.sort((a, b) => depths[a] - depths[b]);
+    writeOrder();
+  };
+  return labels;
 }
 
 async function addHrrrCloudPreviewLayer() {
