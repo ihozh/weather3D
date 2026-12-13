@@ -38,15 +38,16 @@ export const regions = {
     title: "South Alabama Agricultural Digital Twin",
     stationNetwork: "South Alabama Mesonet",
     bounds: { west: -88.75, south: 30.14, east: -85.65, north: 31.4 },
+    // ~297 km x 139 km on the ground; true aspect ratio.
     terrainWidth: 230,
-    terrainDepth: 76,
+    terrainDepth: 108,
     // Paths are relative to the data base; `weather: null` means the legacy
     // default location (WEATHER3D_API_BASE, i.e. data/weather/hrrr).
     weatherPath: null,
     csbPath: "csb-mesonet-crops.geojson",
     waterPath: "water/usa-detailed-water-bodies.geojson",
     cropCategories: crops("corn", "cotton", "peanuts", "soybeans", "pasture"),
-    lowView: { position: [-76, 20, 36], target: [-66, 2, -16] },
+    lowView: { position: [-76, 20, 29], target: [-66, 2, -23] },
     stations: [
       { name: "Agricola", lat: 30.82, lon: -88.5, status: "active" },
       { name: "Andalusia", lat: 31.29, lon: -86.5, status: "active" },
