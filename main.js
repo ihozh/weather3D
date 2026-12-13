@@ -1131,12 +1131,42 @@ async function addCsbBoundaryLayer() {
     const scaleX = terrainWidth / mesh.terrain.width;
     const scaleZ = terrainDepth / mesh.terrain.depth;
 
+    // Crops that share a legend category share its colours too, so each
+    // category is drawn as one fill mesh and one outline mesh.
+    const merged = new Map();
     mesh.groups.forEach((group) => {
       const cropName = group.crop;
-      const { positions, indices, segments } = expandCsbGroup(group, scaleX, scaleZ);
+      const category = cropCategory(cropName);
+      const fill = cropFillColor(cropName);
+      const line = cropBoundaryColor(cropName);
+      const key = `${category}|${fill}|${line}`;
+      if (!merged.has(key)) merged.set(key, { category, fill, line, parts: [] });
+      merged.get(key).parts.push(expandCsbGroup(group, scaleX, scaleZ));
+    });
+
+    merged.forEach(({ category, fill, line, parts }) => {
+      const total = (field) => parts.reduce((sum, part) => sum + part[field].length, 0);
+      const positions = new Float32Array(total("positions"));
+      const indices = new Uint32Array(total("indices"));
+      const segments = new Float32Array(total("segments"));
+      let positionOffset = 0;
+      let indexOffset = 0;
+      let segmentOffset = 0;
+      parts.forEach((part) => {
+        const vertexOffset = positionOffset / 3;
+        positions.set(part.positions, positionOffset);
+        for (let i = 0; i < part.indices.length; i += 1) {
+          indices[indexOffset + i] = part.indices[i] + vertexOffset;
+        }
+        segments.set(part.segments, segmentOffset);
+        positionOffset += part.positions.length;
+        indexOffset += part.indices.length;
+        segmentOffset += part.segments.length;
+      });
+
       const cropGroup = new THREE.Group();
-      cropGroup.name = `CSB ${cropName}`;
-      cropGroup.userData.cropCategory = cropCategory(cropName);
+      cropGroup.name = `CSB ${category}`;
+      cropGroup.userData.cropCategory = category;
 
       if (indices.length > 0) {
         const fillGeometry = new THREE.BufferGeometry();
@@ -1146,7 +1176,7 @@ async function addCsbBoundaryLayer() {
           new THREE.Mesh(
             fillGeometry,
             new THREE.MeshBasicMaterial({
-              color: cropFillColor(cropName),
+              color: fill,
               transparent: true,
               opacity: 0.36,
               side: THREE.DoubleSide,
@@ -1166,7 +1196,7 @@ async function addCsbBoundaryLayer() {
           new THREE.LineSegments(
             lineGeometry,
             new THREE.LineBasicMaterial({
-              color: cropBoundaryColor(cropName),
+              color: line,
               transparent: true,
               opacity: 1,
               depthTest: false,
