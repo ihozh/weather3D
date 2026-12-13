@@ -272,6 +272,10 @@ function setupScene() {
   renderer.toneMappingExposure = 0.95;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  // The terrain is static and the sun drifts slowly: redraw the shadow map
+  // when the sun has moved a little, not every frame (see updateShadowMap).
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
   container.appendChild(renderer.domElement);
 
   controls = new OrbitControls(camera, renderer.domElement);
@@ -405,6 +409,21 @@ function addSkyDome() {
   skyDome.renderOrder = -10;
   skyDome.frustumCulled = false;
   scene.add(skyDome);
+}
+
+const lastShadowSunDir = new THREE.Vector3();
+let shadowRefreshTimer = 0;
+// cos(0.1 degrees): shadows shift by far less than a pixel in between.
+const SHADOW_SUN_COS = 0.9999985;
+
+function updateShadowMap(delta) {
+  shadowRefreshTimer += delta;
+  // The periodic refresh picks up objects added after start-up (terrain,
+  // stations) without every caller having to remember to ask for one.
+  if (shadowRefreshTimer < 2 && lastShadowSunDir.dot(skySunPosition) > SHADOW_SUN_COS) return;
+  shadowRefreshTimer = 0;
+  lastShadowSunDir.copy(skySunPosition);
+  renderer.shadowMap.needsUpdate = true;
 }
 
 function refreshEnvironment(force = false) {
@@ -1314,9 +1333,26 @@ async function loadCloudVolume() {
     texture.magFilter = THREE.LinearFilter;
     texture.unpackAlignment = 1;
     texture.needsUpdate = true;
-    // Bytes of 0 or 1 are below the shader's density cutoff for both channels.
-    const empty = !bytes.some((value) => value > 1);
-    return { meta, texture, empty };
+    // Lowest and highest level holding any cloud. Bytes of 0 or 1 are below
+    // the shader's density cutoff for both channels.
+    const levelSize = meta.shape.x * meta.shape.y * channelCount;
+    let minLevel = -1;
+    let maxLevel = -1;
+    for (let level = 0; level < meta.shape.z; level += 1) {
+      const start = level * levelSize;
+      const end = start + levelSize;
+      let occupied = false;
+      for (let index = start; index < end; index += 1) {
+        if (bytes[index] > 1) {
+          occupied = true;
+          break;
+        }
+      }
+      if (!occupied) continue;
+      if (minLevel < 0) minLevel = level;
+      maxLevel = level;
+    }
+    return { meta, texture, empty: minLevel < 0, minLevel, maxLevel };
   }
 
   const [frame0, frame1] = await Promise.all([
@@ -1333,6 +1369,11 @@ async function loadCloudVolume() {
     texture1: second.texture,
     // Clear sky in both frames: the raymarch would only ever find nothing.
     empty: frame0.empty && second.empty,
+    minLevel: Math.min(
+      frame0.empty ? Infinity : frame0.minLevel,
+      second.empty ? Infinity : second.minLevel,
+    ),
+    maxLevel: Math.max(frame0.maxLevel, second.maxLevel),
   };
 }
 
@@ -1358,10 +1399,8 @@ function addVolumeCloud(group, volume) {
       cloudTime: { value: 0 },
       cloudWindProfile: { value: createEmptyCloudWindProfile() },
       cloudWindLayerCount: { value: 0 },
-      cloudWindUMap0: { value: null },
-      cloudWindVMap0: { value: null },
-      cloudWindUMap1: { value: null },
-      cloudWindVMap1: { value: null },
+      cloudWindMap: { value: null },
+      cloudYRange: { value: new THREE.Vector2(-boxHeight / 2, boxHeight / 2) },
       hasCloudWindVolume: { value: false },
       cloudAlpha: { value: 0 },
       cloudAdvectionSeconds: { value: 0 },
@@ -1396,10 +1435,8 @@ function addVolumeCloud(group, volume) {
       uniform float cloudTime;
       uniform vec2 cloudWindProfile[40];
       uniform int cloudWindLayerCount;
-      uniform sampler3D cloudWindUMap0;
-      uniform sampler3D cloudWindVMap0;
-      uniform sampler3D cloudWindUMap1;
-      uniform sampler3D cloudWindVMap1;
+      uniform sampler3D cloudWindMap;
+      uniform vec2 cloudYRange;
       uniform bool hasCloudWindVolume;
       uniform float cloudAlpha;
       uniform float cloudAdvectionSeconds;
@@ -1425,9 +1462,9 @@ function addVolumeCloud(group, volume) {
         float heightRatio = clamp(localUv.y, 0.0, 0.999);
         vec3 windCoord = vec3(localUv.x, 1.0 - localUv.z, heightRatio);
         if (hasCloudWindVolume) {
-          vec2 wind0 = vec2(texture(cloudWindUMap0, windCoord).r, -texture(cloudWindVMap0, windCoord).r);
-          vec2 wind1 = vec2(texture(cloudWindUMap1, windCoord).r, -texture(cloudWindVMap1, windCoord).r);
-          return mix(wind0, wind1, cloudAlpha);
+          // One fetch: (u, v) of the first frame in rg, of the second in ba.
+          vec4 packed = texture(cloudWindMap, windCoord);
+          return mix(vec2(packed.r, -packed.g), vec2(packed.b, -packed.a), cloudAlpha);
         }
         if (cloudWindLayerCount > 0) {
           int layerIndex = int(floor(heightRatio * float(cloudWindLayerCount)));
@@ -1508,13 +1545,31 @@ function addVolumeCloud(group, volume) {
         float rayLength = bounds.y - bounds.x;
         float stepLength = rayLength / float(steps);
         vec3 stepVector = rayDirection * stepLength;
-        vec3 position = vOrigin + rayDirection * bounds.x;
+
+        // Only the steps inside the height band that holds cloud are taken.
+        // Step positions are unchanged, so the result is identical to
+        // marching the whole box; the skipped steps would all read zero.
+        float firstStep = 0.0;
+        float lastStep = float(steps);
+        if (abs(rayDirection.y) > 0.00001) {
+          float ta = (cloudYRange.x - vOrigin.y) / rayDirection.y;
+          float tb = (cloudYRange.y - vOrigin.y) / rayDirection.y;
+          float bandStart = max(min(ta, tb), bounds.x);
+          float bandEnd = min(max(ta, tb), bounds.y);
+          if (bandStart >= bandEnd) discard;
+          firstStep = floor((bandStart - bounds.x) / stepLength);
+          lastStep = min(lastStep, ceil((bandEnd - bounds.x) / stepLength) + 1.0);
+        } else if (vOrigin.y < cloudYRange.x || vOrigin.y > cloudYRange.y) {
+          discard;
+        }
+        int stepCount = int(lastStep - firstStep);
+        vec3 position = vOrigin + rayDirection * (bounds.x + stepLength * firstStep);
 
         vec3 color = vec3(0.0);
         float alpha = 0.0;
 
         for (int i = 0; i < 160; i++) {
-          if (i >= steps) break;
+          if (i >= stepCount) break;
           vec2 rawDensity = sampleCloud(position);
 
           // Below these cutoffs both water and ice evaluate to zero, so skip
@@ -1565,6 +1620,15 @@ function addVolumeCloud(group, volume) {
   mesh.position.y = boxHeight * 0.56;
   mesh.renderOrder = 8;
   mesh.visible = !volume.empty;
+  if (!volume.empty) {
+    // Local-space height band that contains every cloudy level. Linear
+    // filtering spreads a level half a texel past its neighbours' centres,
+    // hence the -0.5 / +1.5.
+    const levels = volume.meta.shape.z;
+    const bottom = clamp01((volume.minLevel - 0.5) / levels);
+    const top = clamp01((volume.maxLevel + 1.5) / levels);
+    material.uniforms.cloudYRange.value.set((bottom - 0.5) * boxHeight, (top - 0.5) * boxHeight);
+  }
   group.add(mesh);
   setupHalfResClouds(group, mesh);
 }
@@ -1708,8 +1772,6 @@ async function loadWindVolume() {
       u,
       v,
       w,
-      uTexture: createWindComponentTexture(u, meta),
-      vTexture: createWindComponentTexture(v, meta),
     };
   }
 
@@ -1731,12 +1793,25 @@ async function loadWindVolume() {
     },
     frame0,
     frame1,
+    windTexture: createPackedWindTexture(frame0, frame1),
   };
 }
 
-function createWindComponentTexture(values, meta) {
-  const texture = new THREE.Data3DTexture(values, meta.shape.x, meta.shape.y, meta.shape.z);
-  texture.format = THREE.RedFormat;
+// Horizontal wind of both forecast frames in one RGBA texture (u0, v0, u1, v1)
+// so the cloud shader needs a single fetch per sample instead of four.
+function createPackedWindTexture(frame0, frame1) {
+  const { x, y, z } = frame0.meta.shape;
+  const count = x * y * z;
+  if (frame1.u.length !== count || frame1.v.length !== count) return null;
+  const packed = new Float32Array(count * 4);
+  for (let index = 0; index < count; index += 1) {
+    packed[index * 4] = frame0.u[index];
+    packed[index * 4 + 1] = frame0.v[index];
+    packed[index * 4 + 2] = frame1.u[index];
+    packed[index * 4 + 3] = frame1.v[index];
+  }
+  const texture = new THREE.Data3DTexture(packed, x, y, z);
+  texture.format = THREE.RGBAFormat;
   texture.type = THREE.FloatType;
   texture.minFilter = THREE.NearestFilter;
   texture.magFilter = THREE.NearestFilter;
@@ -2794,13 +2869,8 @@ function applyCloudWindProfile(volume) {
   const profile = createLayerMeanWindProfile(volume);
   cloudVolumeMaterial.uniforms.cloudWindProfile.value = profile;
   cloudVolumeMaterial.uniforms.cloudWindLayerCount.value = profile.length;
-  cloudVolumeMaterial.uniforms.cloudWindUMap0.value = volume.frame0.uTexture;
-  cloudVolumeMaterial.uniforms.cloudWindVMap0.value = volume.frame0.vTexture;
-  cloudVolumeMaterial.uniforms.cloudWindUMap1.value = volume.frame1.uTexture;
-  cloudVolumeMaterial.uniforms.cloudWindVMap1.value = volume.frame1.vTexture;
-  cloudVolumeMaterial.uniforms.hasCloudWindVolume.value = Boolean(
-    volume.frame0.uTexture && volume.frame0.vTexture && volume.frame1.uTexture && volume.frame1.vTexture,
-  );
+  cloudVolumeMaterial.uniforms.cloudWindMap.value = volume.windTexture;
+  cloudVolumeMaterial.uniforms.hasCloudWindVolume.value = Boolean(volume.windTexture);
 }
 
 function createLayerMeanWindProfile(volume) {
@@ -3166,6 +3236,7 @@ function animate() {
     refreshEnvironment(false);
   }
 
+  updateShadowMap(delta);
   controls.update();
   updateDirectionLabels();
   updateCloudAnimation();
