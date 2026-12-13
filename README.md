@@ -41,7 +41,7 @@ node scripts/fetch-usa-detailed-water.mjs <id>
 ```
 
 `scripts/build-latest-weather.sh` builds the hourly HRRR assets for every
-region in `scripts/regions.json` from a single GRIB download. Frames are
+region in `scripts/regions.json` from a single GRIB download and decode. Frames are
 resampled from the native HRRR Lambert grid onto a regular lon/lat grid, and
 winds are rotated to true east/north components.
 

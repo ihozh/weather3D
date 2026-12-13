@@ -47,22 +47,31 @@ def main() -> None:
     speed = np.hypot(u, v)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     suffix = args.name.removeprefix("wind-")
+
+    # Stored as little-endian int16 = value / scale. 0.01 m/s and 0.002 Pa/s
+    # steps are far below what the display resolves, and the files are half
+    # the size of float32.
+    scales = {"u": 0.01, "v": 0.01, "w": 0.002}
     for name, array in [("u", u), ("v", v), ("w", w)]:
-        array.tofile(args.out_dir / f"wind-{name}-{suffix}.f32")
+        quantized = np.clip(np.round(array / scales[name]), -32767, 32767).astype("<i2")
+        quantized.tofile(args.out_dir / f"wind-{name}-{suffix}.i16")
+        # Remove the float32 file an older version of this script wrote.
+        (args.out_dir / f"wind-{name}-{suffix}.f32").unlink(missing_ok=True)
 
     meta = {
-        "schema": "hrrr-wind-volume/f32-v0",
+        "schema": "hrrr-wind-volume/i16-v1",
         "source": str(args.frame),
         "shape": {
             "z": int(u.shape[0]),
             "y": int(u.shape[1]),
             "x": int(u.shape[2]),
         },
-        "dtype": "float32",
+        "dtype": "int16",
+        "scales": scales,
         "components": {
-            "u": f"wind-u-{suffix}.f32",
-            "v": f"wind-v-{suffix}.f32",
-            "w": f"wind-w-{suffix}.f32",
+            "u": f"wind-u-{suffix}.i16",
+            "v": f"wind-v-{suffix}.i16",
+            "w": f"wind-w-{suffix}.i16",
         },
         "level_min_hpa": float(np.min(levels)),
         "level_max_hpa": float(np.max(levels)),

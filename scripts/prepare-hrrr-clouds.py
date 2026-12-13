@@ -109,6 +109,18 @@ def parse_args() -> argparse.Namespace:
         help="Output root for manifests and cropped frames.",
     )
     parser.add_argument(
+        "--regions-file",
+        type=Path,
+        help="Prepare every region in this JSON file (see scripts/regions.json) from one GRIB "
+        "decode. Overrides --region and --out.",
+    )
+    parser.add_argument(
+        "--only",
+        nargs="+",
+        metavar="REGION_ID",
+        help="With --regions-file: only prepare these region ids.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print and write the manifest without downloading HRRR data.",
@@ -249,16 +261,17 @@ def parse_local_gribs(values: list[str]) -> dict[int, Path]:
     return local_gribs
 
 
-def prepare_with_local_gribs(manifest: dict, out_root: Path, local_gribs: dict[int, Path]) -> dict:
-    for frame in manifest["frames"]:
-        hour = frame["forecast_hour"]
-        if hour not in local_gribs:
-            continue
-        pack_grib_frame(local_gribs[hour], frame, manifest, out_root)
-    return manifest
+def frame_for_hour(manifest: dict, hour: int) -> dict:
+    return next(frame for frame in manifest["frames"] if frame["forecast_hour"] == hour)
 
 
-def prepare_with_herbie(manifest: dict, out_root: Path, download_only: bool) -> dict:
+def prepare_with_local_gribs(targets: list[tuple[dict, Path]], local_gribs: dict[int, Path]) -> None:
+    for hour in targets[0][0]["forecast_hours"]:
+        if hour in local_gribs:
+            pack_grib_frame(local_gribs[hour], hour, targets)
+
+
+def prepare_with_herbie(targets: list[tuple[dict, Path]], download_only: bool) -> None:
     os.environ.setdefault("HERBIE_CONFIG_PATH", str(Path(".herbie_runtime").resolve()))
 
     try:
@@ -269,29 +282,31 @@ def prepare_with_herbie(manifest: dict, out_root: Path, download_only: bool) -> 
             "or rerun with --dry-run.",
         ) from error
 
-    cycle = datetime.strptime(manifest["cycle_id"], "%Y%m%d%H")
+    first_manifest, first_out = targets[0]
+    cycle = datetime.strptime(first_manifest["cycle_id"], "%Y%m%d%H")
     search = grib_search_pattern()
 
-    for frame in manifest["frames"]:
-        hour = frame["forecast_hour"]
-        hrrr = Herbie(cycle, model="hrrr", product=manifest["product"], fxx=hour)
+    for hour in first_manifest["forecast_hours"]:
+        # The GRIB subset covers all of CONUS, so one download serves every region.
+        hrrr = Herbie(cycle, model="hrrr", product=first_manifest["product"], fxx=hour)
         grib_path = Path(
             hrrr.download(
                 search=search,
-                save_dir=out_root / "grib",
+                save_dir=first_out / "grib",
             ),
         )
-        frame["source_grib"] = str(grib_path)
         if download_only:
-            frame["status"] = "downloaded"
-            frame["note"] = "Downloaded matching GRIB messages; crop/packing skipped."
+            for manifest, _ in targets:
+                frame = frame_for_hour(manifest, hour)
+                frame["source_grib"] = str(grib_path)
+                frame["status"] = "downloaded"
+                frame["note"] = "Downloaded matching GRIB messages; crop/packing skipped."
         else:
-            pack_grib_frame(grib_path, frame, manifest, out_root)
-
-    return manifest
+            pack_grib_frame(grib_path, hour, targets)
 
 
-def pack_grib_frame(grib_path: Path, frame: dict, manifest: dict, out_root: Path) -> None:
+def pack_grib_frame(grib_path: Path, hour: int, targets: list[tuple[dict, Path]]) -> None:
+    """Decode one GRIB file once and write a cropped frame for every target."""
     try:
         import cfgrib
         import numpy as np
@@ -306,23 +321,26 @@ def pack_grib_frame(grib_path: Path, frame: dict, manifest: dict, out_root: Path
         backend_kwargs={"indexpath": ""},
     )
     try:
-        arrays, coords, dims = extract_frame_arrays(datasets, manifest["region"])
-        output_path = out_root / frame["path"]
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(
-            output_path,
-            **arrays,
-            latitude=coords["latitude"].astype("float32"),
-            longitude=coords["longitude"].astype("float32"),
-            levels=coords["levels"].astype("float32"),
-            variable_names=np.array(list(arrays.keys())),
-        )
+        results = extract_frame_arrays(datasets, [manifest["region"] for manifest, _ in targets])
+        valid_time = infer_valid_time(datasets)
+        for (manifest, out_root), (arrays, coords, dims) in zip(targets, results):
+            frame = frame_for_hour(manifest, hour)
+            output_path = out_root / frame["path"]
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                output_path,
+                **arrays,
+                latitude=coords["latitude"].astype("float32"),
+                longitude=coords["longitude"].astype("float32"),
+                levels=coords["levels"].astype("float32"),
+                variable_names=np.array(list(arrays.keys())),
+            )
 
-        frame["status"] = "prepared"
-        frame["source_grib"] = str(grib_path)
-        frame["shape"] = dims
-        frame["dtype"] = "float16"
-        frame["valid_time_utc"] = infer_valid_time(datasets)
+            frame["status"] = "prepared"
+            frame["source_grib"] = str(grib_path)
+            frame["shape"] = dims
+            frame["dtype"] = "float16"
+            frame["valid_time_utc"] = valid_time
     finally:
         for dataset in datasets:
             dataset.close()
@@ -407,34 +425,82 @@ def grid_rotation(data_array: Any, source_lon: Any) -> Optional[Any]:
     return np.radians(cone * delta)
 
 
-def extract_frame_arrays(datasets: list[Any], region: dict[str, float]) -> tuple[dict, dict, dict]:
+def crop_slices(lat: Any, lon: Any, region: dict[str, float]) -> tuple[slice, slice]:
+    """Row/column slices of the native grid that cover a lon/lat box."""
     import numpy as np
 
-    native = {}
-    coords = None
-    rotation = None
-    crop_region = padded_region(region)
+    mask = (
+        (lon >= region["west"])
+        & (lon <= region["east"])
+        & (lat >= region["south"])
+        & (lat <= region["north"])
+    )
+    rows = np.flatnonzero(mask.any(axis=1))
+    columns = np.flatnonzero(mask.any(axis=0))
+    if rows.size == 0 or columns.size == 0:
+        raise SystemExit("HRRR crop is empty for the requested region.")
+    return slice(int(rows[0]), int(rows[-1]) + 1), slice(int(columns[0]), int(columns[-1]) + 1)
+
+
+def extract_frame_arrays(
+    datasets: list[Any], regions: list[dict[str, float]]
+) -> list[tuple[dict, dict, dict]]:
+    """Crop every requested variable for every region.
+
+    Each variable is decoded from the GRIB exactly once, however many regions
+    are requested; decoding the CONUS-wide messages dominates the run time.
+    """
+    import numpy as np
+
+    natives: list[dict] = [{} for _ in regions]
+    native_coords: list[Optional[dict]] = [None for _ in regions]
+    rotations: list[Optional[Any]] = [None for _ in regions]
+    slices: Optional[list[tuple[slice, slice]]] = None
 
     for canonical_name, spec in VARIABLES.items():
         data_array = find_data_array(datasets, spec["aliases"])
         if data_array is None:
             continue
 
-        cropped = crop_data_array(data_array, crop_region)
-        normalized = normalize_data_array(cropped)
-        native[canonical_name] = np.nan_to_num(
-            normalized.values.astype("float32"), nan=0.0, posinf=0.0, neginf=0.0
-        )
+        normalized = normalize_data_array(data_array)
+        coords = extract_coords(normalized)
+        if coords["latitude"].ndim != 2:
+            raise SystemExit(f"{data_array.name} is not on a 2D lat/lon grid.")
+        if slices is None:
+            slices = [
+                crop_slices(coords["latitude"], coords["longitude"], padded_region(region))
+                for region in regions
+            ]
 
-        if coords is None:
-            coords = extract_coords(normalized)
-        if canonical_name == "u_wind":
-            rotation = grid_rotation(data_array, extract_coords(normalized)["longitude"])
+        values = normalized.values  # decodes this variable's GRIB messages once
+        for index, (rows, columns) in enumerate(slices):
+            cropped = np.nan_to_num(
+                values[:, rows, columns].astype("float32"), nan=0.0, posinf=0.0, neginf=0.0
+            )
+            natives[index][canonical_name] = cropped
+            if native_coords[index] is None:
+                native_coords[index] = {
+                    "latitude": coords["latitude"][rows, columns],
+                    "longitude": coords["longitude"][rows, columns],
+                    "levels": coords["levels"],
+                }
+            if canonical_name == "u_wind":
+                rotations[index] = grid_rotation(data_array, coords["longitude"][rows, columns])
+        del values
 
-    if not native:
+    if not natives[0]:
         raise SystemExit("No requested HRRR variables were found in the GRIB file.")
-    if coords is None:
-        raise SystemExit("Unable to extract coordinates from cropped HRRR frame.")
+
+    return [
+        regrid_region(region, native, coords, rotation)
+        for region, native, coords, rotation in zip(regions, natives, native_coords, rotations)
+    ]
+
+
+def regrid_region(
+    region: dict[str, float], native: dict, coords: dict, rotation: Optional[Any]
+) -> tuple[dict, dict, dict]:
+    import numpy as np
 
     # Turn grid-relative winds into true east/north components before the
     # grid itself is straightened out.
@@ -452,7 +518,7 @@ def extract_frame_arrays(datasets: list[Any], region: dict[str, float]) -> tuple
         flat = values.reshape(values.shape[0], -1)
         arrays[canonical_name] = flat[:, nearest].reshape(values.shape[0], *target_lat.shape).astype("float16")
 
-    coords = {"latitude": target_lat, "longitude": target_lon, "levels": coords["levels"]}
+    out_coords = {"latitude": target_lat, "longitude": target_lon, "levels": coords["levels"]}
     dims = {
         "z": int(coords["levels"].shape[0]),
         "y": int(target_lat.shape[0]),
@@ -462,7 +528,7 @@ def extract_frame_arrays(datasets: list[Any], region: dict[str, float]) -> tuple
         "variables_found": sorted(arrays.keys()),
         "variables_missing": sorted(set(VARIABLES) - set(arrays)),
     }
-    return arrays, coords, dims
+    return arrays, out_coords, dims
 
 
 def find_data_array(datasets: list[Any], aliases: list[str]) -> Optional[Any]:
@@ -490,32 +556,6 @@ def data_array_priority(data_array: Any) -> tuple[int, int]:
     type_of_level = str(data_array.attrs.get("GRIB_typeOfLevel", "")).lower()
     is_pressure_level = type_of_level == "isobaricinhpa"
     return (int(is_pressure_level), len(data_array.dims))
-
-
-def crop_data_array(data_array: Any, region: dict[str, float]) -> Any:
-    lon = data_array.coords.get("longitude")
-    lat = data_array.coords.get("latitude")
-    if lon is None or lat is None:
-        raise SystemExit(f"{data_array.name} is missing latitude/longitude coordinates.")
-
-    lon_values = lon
-    if float(lon.max()) > 180:
-        west = region["west"] % 360
-        east = region["east"] % 360
-    else:
-        west = region["west"]
-        east = region["east"]
-
-    mask = (
-        (lon_values >= west)
-        & (lon_values <= east)
-        & (lat >= region["south"])
-        & (lat <= region["north"])
-    )
-    cropped = data_array.where(mask, drop=True)
-    if 0 in cropped.shape:
-        raise SystemExit(f"{data_array.name} crop is empty for the requested region.")
-    return cropped
 
 
 def normalize_data_array(data_array: Any) -> Any:
@@ -566,6 +606,29 @@ def infer_valid_time(datasets: list[Any]) -> Optional[str]:
     return None
 
 
+def load_targets(args: argparse.Namespace) -> list[tuple[str, dict[str, float], Path]]:
+    """(label, region bounds, output root) for every region to prepare."""
+    if not args.regions_file:
+        return [("region", region_from_args(args.region), args.out)]
+
+    entries = json.loads(args.regions_file.read_text(encoding="utf-8"))["regions"]
+    known = [entry["id"] for entry in entries]
+    for wanted in args.only or []:
+        if wanted not in known:
+            raise SystemExit(f"Unknown region '{wanted}'. Known: {', '.join(known)}")
+    selected = [entry for entry in entries if not args.only or entry["id"] in args.only]
+    if not selected:
+        raise SystemExit("No regions selected.")
+    return [
+        (
+            entry["id"],
+            region_from_args([entry["bounds"][key] for key in ("west", "south", "east", "north")]),
+            Path(entry["weather_out"]),
+        )
+        for entry in selected
+    ]
+
+
 def main() -> None:
     args = parse_args()
     cycle = (
@@ -573,23 +636,27 @@ def main() -> None:
         if args.latest
         else parse_cycle(args.date)
     )
-    region = region_from_args(args.region)
-    manifest = build_manifest(cycle, args.fxx, region)
+    region_targets = load_targets(args)
+    targets = [(build_manifest(cycle, args.fxx, region), out) for _, region, out in region_targets]
     local_gribs = parse_local_gribs(args.local_grib)
 
     if args.dry_run:
-        manifest["dry_run"] = True
+        for manifest, _ in targets:
+            manifest["dry_run"] = True
     elif local_gribs:
-        manifest = prepare_with_local_gribs(manifest, args.out, local_gribs)
+        prepare_with_local_gribs(targets, local_gribs)
     else:
-        manifest = prepare_with_herbie(manifest, args.out, args.download_only)
+        prepare_with_herbie(targets, args.download_only)
 
-    manifest_path = write_manifest(manifest, args.out)
-    print(f"Cycle: {manifest['cycle_utc']}")
-    print(f"Region: {region['west']}, {region['south']}, {region['east']}, {region['north']}")
+    print(f"Cycle: {targets[0][0]['cycle_utc']}")
     print(f"Forecast hours: {', '.join(str(hour) for hour in args.fxx)}")
     print(f"Variables: {', '.join(VARIABLES)}")
-    print(f"Manifest: {manifest_path}")
+    for (label, region, _), (manifest, out) in zip(region_targets, targets):
+        manifest_path = write_manifest(manifest, out)
+        print(
+            f"{label}: {region['west']}, {region['south']}, {region['east']}, {region['north']}"
+            f" -> {manifest_path}"
+        )
 
 
 if __name__ == "__main__":

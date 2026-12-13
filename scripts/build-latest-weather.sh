@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # Build browser-ready HRRR assets for every region in scripts/regions.json.
 #
-# The first region finds the latest HRRR cycle and downloads the GRIB subset
-# (the download covers all of CONUS, so it is region-independent). Every later
-# region reuses that same GRIB file and only re-crops it.
+# The latest HRRR cycle is downloaded and decoded once (the GRIB subset covers
+# all of CONUS), and every region is cropped from that single decode.
 #
 # Env:
 #   REGIONS            space-separated region ids to build (default: all)
@@ -51,41 +50,26 @@ if [ -z "${REGION_LINES}" ]; then
   exit 1
 fi
 
-CYCLE=""
-GRIB_ROOT=""
-SOURCE_MANIFEST=""
+ONLY_ARGS=()
+if [ -n "${REGIONS}" ]; then
+  # shellcheck disable=SC2206
+  ONLY_ARGS=(--only ${REGIONS})
+fi
+
+${PYTHON_BIN} scripts/prepare-hrrr-clouds.py \
+  --latest \
+  --latest-lookback "${LATEST_LOOKBACK}" \
+  --fxx ${FORECAST_HOURS} \
+  --regions-file scripts/regions.json \
+  ${ONLY_ARGS[@]+"${ONLY_ARGS[@]}"}
+
+# The first region's output directory holds the shared GRIB download.
+FIRST_OUT="$(printf "%s\n" "${REGION_LINES}" | head -n 1 | cut -d " " -f 2)"
+GRIB_ROOT="${FIRST_OUT}/grib"
+CYCLE="$(${PYTHON_BIN} -c 'import json, sys; print(json.load(open(sys.argv[1]))["cycle_id"])' "${FIRST_OUT}/latest.json")"
 
 while read -r REGION_ID OUT WEST SOUTH EAST NORTH; do
   echo "==> Region ${REGION_ID} -> ${OUT}"
-
-  if [ -z "${CYCLE}" ]; then
-    ${PYTHON_BIN} scripts/prepare-hrrr-clouds.py \
-      --latest \
-      --latest-lookback "${LATEST_LOOKBACK}" \
-      --fxx ${FORECAST_HOURS} \
-      --region "${WEST}" "${SOUTH}" "${EAST}" "${NORTH}" \
-      --out "${OUT}"
-    CYCLE="$(${PYTHON_BIN} -c 'import json, sys; print(json.load(open(sys.argv[1]))["cycle_id"])' "${OUT}/latest.json")"
-    GRIB_ROOT="${OUT}/grib"
-    SOURCE_MANIFEST="${OUT}/${CYCLE}/manifest.json"
-  else
-    # Reuse the GRIB files the first region downloaded for this cycle.
-    LOCAL_GRIB_ARGS=()
-    while read -r HOUR GRIB_PATH; do
-      LOCAL_GRIB_ARGS+=(--local-grib "${HOUR}=${GRIB_PATH}")
-    done < <(${PYTHON_BIN} -c '
-import json, sys
-for frame in json.load(open(sys.argv[1]))["frames"]:
-    print(frame["forecast_hour"], frame["source_grib"])
-' "${SOURCE_MANIFEST}")
-
-    ${PYTHON_BIN} scripts/prepare-hrrr-clouds.py \
-      --date "${CYCLE}" \
-      --fxx ${FORECAST_HOURS} \
-      --region "${WEST}" "${SOUTH}" "${EAST}" "${NORTH}" \
-      --out "${OUT}" \
-      "${LOCAL_GRIB_ARGS[@]}"
-  fi
 
   for FXX in ${FORECAST_HOURS}; do
     FRAME="${OUT}/${CYCLE}/f$(printf "%02d" "${FXX}").npz"

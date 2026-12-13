@@ -152,7 +152,7 @@ All endpoints return CORS headers (`Access-Control-Allow-Origin: *`).
 | `GET /api/hrrr/volume/cloud-water-fNN.json` | Volume metadata (shape, scale, channels) | 5 min |
 | `GET /api/hrrr/volume/cloud-water-fNN.u8` | uint8 volume bytes (x×y×z×channels) | 5 min |
 | `GET /api/hrrr/wind-volume/wind-fNN.json` | Wind volume metadata | 5 min |
-| `GET /api/hrrr/wind-volume/wind-{u,v,w}-fNN.f32` | float32 wind component grids | 5 min |
+| `GET /api/hrrr/wind-volume/wind-{u,v,w}-fNN.i16` | int16 wind component grids (scale in the metadata) | 5 min |
 | `GET /api/data/csb-mesonet-crops.geojson` | Crop field boundaries (gzipped, ~1.5 MB) | 1 h |
 | `GET /api/data/water/usa-detailed-water-bodies.geojson` | River/lake polygons | 1 h |
 

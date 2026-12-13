@@ -239,7 +239,7 @@ http://VPS_IP/api/hrrr/latest.json       # API endpoint
 │       ├── latest.json
 │       ├── 2026052201/{manifest.json,f01.npz,f02.npz}
 │       ├── volume/{*.json,*.u8}
-│       ├── wind-volume/{*.json,*.f32}
+│       ├── wind-volume/{*.json,*.i16}
 │       └── *-preview.json
 ├── deploy/
 ├── docs/

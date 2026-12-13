@@ -232,15 +232,22 @@ function syncWeatherTimeControl() {
   updateWeatherTimeLabel(timeMs);
 }
 
+const weatherTimeFormatter = new Intl.DateTimeFormat(undefined, {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+let weatherTimeLabelMinute = -1;
+
+// Called every frame; the label only shows minutes, so only touch the DOM
+// when the minute changes.
 function updateWeatherTimeLabel(timeMs = selectedWeatherTimeMs) {
   if (!weatherTimeLabel || !timeMs) return;
-  const label = new Intl.DateTimeFormat(undefined, {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  }).format(new Date(timeMs));
-  weatherTimeLabel.textContent = label;
+  const minute = Math.floor(timeMs / 60000);
+  if (minute === weatherTimeLabelMinute) return;
+  weatherTimeLabelMinute = minute;
+  weatherTimeLabel.textContent = weatherTimeFormatter.format(new Date(timeMs));
 }
 
 function setupScene() {
@@ -756,7 +763,7 @@ function addWaterPlane() {
 
 async function loadDetailedWaterMask() {
   try {
-    const response = await fetch(waterUrl(), { cache: "no-store" });
+    const response = await fetch(waterUrl());
     if (!response.ok) throw new Error(`USA Detailed Water Bodies request failed: ${response.status}`);
     const geojson = await response.json();
     const mask = createDetailedWaterMaskTexture(geojson);
@@ -1012,7 +1019,7 @@ async function addCsbBoundaryLayer() {
   layer.name = "USDA CSB field boundaries";
 
   try {
-    const response = await fetch(csbUrl(), { cache: "no-store" });
+    const response = await fetch(csbUrl());
     if (!response.ok) throw new Error(`CSB GeoJSON request failed: ${response.status}`);
     const geojson = await response.json();
     const features = geojson.features ?? [];
@@ -1023,6 +1030,9 @@ async function addCsbBoundaryLayer() {
       const geometry = feature.geometry;
       if (!geometry) return;
       const cropName = feature.properties?.crop_name ?? "Unknown";
+      // Fields outside the region's crop categories are never shown, so do
+      // not spend time triangulating them.
+      if (cropCategory(cropName) === "other") return;
       if (!geometryByCrop.has(cropName)) {
         geometryByCrop.set(cropName, { segments: [], shapes: [] });
       }
@@ -1275,7 +1285,9 @@ async function loadCloudVolume() {
     });
     if (!metaResponse.ok) throw new Error(`HRRR volume metadata request failed: ${metaResponse.status}`);
     const meta = await metaResponse.json();
-    const dataResponse = await fetch(weatherUrl(`volume/${meta.data}`), { cache: "no-store" });
+    // "no-cache" revalidates with the server: unchanged data costs a 304
+    // instead of a full download, and new hourly data is never stale.
+    const dataResponse = await fetch(weatherUrl(`volume/${meta.data}`), { cache: "no-cache" });
     if (!dataResponse.ok) throw new Error(`HRRR volume request failed: ${dataResponse.status}`);
     const bytes = new Uint8Array(await dataResponse.arrayBuffer());
     const channelCount = meta.channels?.length ?? 1;
@@ -1291,17 +1303,26 @@ async function loadCloudVolume() {
     texture.magFilter = THREE.LinearFilter;
     texture.unpackAlignment = 1;
     texture.needsUpdate = true;
-    return { meta, texture };
+    // Bytes of 0 or 1 are below the shader's density cutoff for both channels.
+    const empty = !bytes.some((value) => value > 1);
+    return { meta, texture, empty };
   }
 
-  const frame0 = await loadCloudFrame("cloud-water-f01");
-  let frame1 = frame0;
-  try {
-    frame1 = await loadCloudFrame("cloud-water-f02");
-  } catch (error) {
-    console.warn("HRRR F02 cloud volume unavailable; falling back to F01 only.", error);
-  }
-  return { meta: frame0.meta, texture0: frame0.texture, texture1: frame1.texture };
+  const [frame0, frame1] = await Promise.all([
+    loadCloudFrame("cloud-water-f01"),
+    loadCloudFrame("cloud-water-f02").catch((error) => {
+      console.warn("HRRR F02 cloud volume unavailable; falling back to F01 only.", error);
+      return null;
+    }),
+  ]);
+  const second = frame1 ?? frame0;
+  return {
+    meta: frame0.meta,
+    texture0: frame0.texture,
+    texture1: second.texture,
+    // Clear sky in both frames: the raymarch would only ever find nothing.
+    empty: frame0.empty && second.empty,
+  };
 }
 
 function addVolumeCloud(group, volume) {
@@ -1484,34 +1505,39 @@ function addVolumeCloud(group, volume) {
         for (int i = 0; i < 160; i++) {
           if (i >= steps) break;
           vec2 rawDensity = sampleCloud(position);
-          float heightTint = clamp(position.y / boxSize.y + 0.5, 0.0, 1.0);
-          float detail = valueNoise(position * 0.075 + vec3(cloudTime * 0.012, 0.0, -cloudTime * 0.009));
-          float fine = valueNoise(position * 0.22 + vec3(11.7, cloudTime * 0.006, 4.1));
-          float breakup = clamp(0.72 + detail * 0.42 + fine * 0.18, 0.45, 1.22);
-          float water = max(rawDensity.r - threshold, 0.0) / max(1.0 - threshold, 0.001);
-          float ice = max(rawDensity.g - threshold * 0.46, 0.0) / max(1.0 - threshold * 0.46, 0.001);
-          water = pow(water, 0.68) * breakup;
-          ice = pow(ice, 0.78) * (0.74 + detail * 0.38);
-          float cloud = (water * 1.05 + ice * 0.55) * cloudMask(position);
 
-          if (cloud > 0.001) {
-            vec2 shadeSample = sampleCloud(position + lightDir * 3.6);
-            float shadeDensity = rawDensity.r + rawDensity.g * 0.58;
-            float shadeProbe = shadeSample.r + shadeSample.g * 0.58;
-            float shade = clamp(0.74 + (shadeDensity - shadeProbe) * 1.42, 0.44, 1.12);
-            vec3 ambientSky = mix(skyColor * 0.55, vec3(1.0), 0.45);
-            vec3 sunLit = mix(vec3(1.0), sunColor, 0.65);
-            vec3 waterColor = mix(ambientSky * 0.78, sunLit, shade);
-            vec3 iceColor = mix(ambientSky * 0.92, vec3(1.0), shade * 0.92 + heightTint * 0.12);
-            float iceMix = clamp(ice / max(water + ice, 0.001), 0.0, 1.0);
-            vec3 cloudColor = mix(waterColor, iceColor, iceMix);
-            float silver = pow(clamp(dot(normalize(lightDir), normalize(-rayDirection)), 0.0, 1.0), 5.0);
-            cloudColor += silver * sunColor * 0.18;
-            float sampleAlpha = 1.0 - exp(-cloud * density * stepLength / 40.0);
-            sampleAlpha *= 1.0 - alpha;
-            color += cloudColor * sampleAlpha;
-            alpha += sampleAlpha;
-            if (alpha > 0.92) break;
+          // Below these cutoffs both water and ice evaluate to zero, so skip
+          // the noise and shading work for empty space.
+          if (rawDensity.r > threshold || rawDensity.g > threshold * 0.46) {
+            float heightTint = clamp(position.y / boxSize.y + 0.5, 0.0, 1.0);
+            float detail = valueNoise(position * 0.075 + vec3(cloudTime * 0.012, 0.0, -cloudTime * 0.009));
+            float fine = valueNoise(position * 0.22 + vec3(11.7, cloudTime * 0.006, 4.1));
+            float breakup = clamp(0.72 + detail * 0.42 + fine * 0.18, 0.45, 1.22);
+            float water = max(rawDensity.r - threshold, 0.0) / max(1.0 - threshold, 0.001);
+            float ice = max(rawDensity.g - threshold * 0.46, 0.0) / max(1.0 - threshold * 0.46, 0.001);
+            water = pow(water, 0.68) * breakup;
+            ice = pow(ice, 0.78) * (0.74 + detail * 0.38);
+            float cloud = (water * 1.05 + ice * 0.55) * cloudMask(position);
+
+            if (cloud > 0.001) {
+              vec2 shadeSample = sampleCloud(position + lightDir * 3.6);
+              float shadeDensity = rawDensity.r + rawDensity.g * 0.58;
+              float shadeProbe = shadeSample.r + shadeSample.g * 0.58;
+              float shade = clamp(0.74 + (shadeDensity - shadeProbe) * 1.42, 0.44, 1.12);
+              vec3 ambientSky = mix(skyColor * 0.55, vec3(1.0), 0.45);
+              vec3 sunLit = mix(vec3(1.0), sunColor, 0.65);
+              vec3 waterColor = mix(ambientSky * 0.78, sunLit, shade);
+              vec3 iceColor = mix(ambientSky * 0.92, vec3(1.0), shade * 0.92 + heightTint * 0.12);
+              float iceMix = clamp(ice / max(water + ice, 0.001), 0.0, 1.0);
+              vec3 cloudColor = mix(waterColor, iceColor, iceMix);
+              float silver = pow(clamp(dot(normalize(lightDir), normalize(-rayDirection)), 0.0, 1.0), 5.0);
+              cloudColor += silver * sunColor * 0.18;
+              float sampleAlpha = 1.0 - exp(-cloud * density * stepLength / 40.0);
+              sampleAlpha *= 1.0 - alpha;
+              color += cloudColor * sampleAlpha;
+              alpha += sampleAlpha;
+              if (alpha > 0.92) break;
+            }
           }
 
           position += stepVector;
@@ -1527,6 +1553,7 @@ function addVolumeCloud(group, volume) {
   const mesh = new THREE.Mesh(geometry, material);
   mesh.position.y = boxHeight * 0.56;
   mesh.renderOrder = 8;
+  mesh.visible = !volume.empty;
   group.add(mesh);
 }
 
@@ -1559,17 +1586,25 @@ async function loadWindVolume() {
 
     async function loadComponent(component) {
       const response = await fetch(weatherUrl(`wind-volume/${meta.components[component]}`), {
-        cache: "no-store",
+        cache: "no-cache",
       });
       if (!response.ok) throw new Error(`HRRR wind ${component} request failed: ${response.status}`);
-      const values = new Float32Array(await response.arrayBuffer());
+      const buffer = await response.arrayBuffer();
+      let values;
+      if (meta.dtype === "int16") {
+        // Quantized int16 (value = stored * scale); see build-wind-volume.py.
+        const stored = new Int16Array(buffer);
+        const scale = meta.scales?.[component] ?? 1;
+        values = new Float32Array(stored.length);
+        for (let index = 0; index < stored.length; index += 1) values[index] = stored[index] * scale;
+      } else {
+        values = new Float32Array(buffer);
+      }
       if (values.length !== count) throw new Error(`HRRR wind ${component} size mismatch`);
       return values;
     }
 
-    const u = await loadComponent("u");
-    const v = await loadComponent("v");
-    const w = await loadComponent("w");
+    const [u, v, w] = await Promise.all(["u", "v", "w"].map(loadComponent));
     return {
       meta,
       u,
@@ -1580,13 +1615,14 @@ async function loadWindVolume() {
     };
   }
 
-  const frame0 = await loadWindFrame("wind-f01");
-  let frame1 = frame0;
-  try {
-    frame1 = await loadWindFrame("wind-f02");
-  } catch (error) {
-    console.warn("HRRR F02 wind volume unavailable; falling back to F01 only.", error);
-  }
+  const [frame0, loadedFrame1] = await Promise.all([
+    loadWindFrame("wind-f01"),
+    loadWindFrame("wind-f02").catch((error) => {
+      console.warn("HRRR F02 wind volume unavailable; falling back to F01 only.", error);
+      return null;
+    }),
+  ]);
+  const frame1 = loadedFrame1 ?? frame0;
   const speedP95 = Math.max(frame0.meta.speed_p95_ms, frame1.meta.speed_p95_ms);
 
   return {
@@ -1657,31 +1693,50 @@ function addWindVolumeTrails(group, volume) {
     }
   }
 
+  // All trails share one LineSegments object (one draw call). Per-trail
+  // colour and opacity are baked into vertex colours: with additive blending
+  // "colour * opacity" is exactly what a per-line opacity produced.
   const trailLength = 34;
-  const baseMaterial = new THREE.LineBasicMaterial({
-    transparent: true,
-    opacity: 0.72,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
+  const segmentCount = trailLength - 1;
+  const verticesPerTrail = segmentCount * 2;
+  const positions = new Float32Array(samples.length * verticesPerTrail * 3);
+  const colors = new Float32Array(samples.length * verticesPerTrail * 3);
+
+  samples.forEach((sample, index) => {
+    const opacity = clamp(0.24 + sample.speedFactor * 0.42 + sample.heightRatio * 0.12, 0.26, 0.86);
+    const color = windHeightColor(sample.heightRatio);
+    const base = index * verticesPerTrail * 3;
+    for (let vertex = 0; vertex < verticesPerTrail; vertex += 1) {
+      colors[base + vertex * 3] = color.r * opacity;
+      colors[base + vertex * 3 + 1] = color.g * opacity;
+      colors[base + vertex * 3 + 2] = color.b * opacity;
+    }
   });
 
-  const trails = samples.map((sample) => {
-    const positions = new Float32Array(trailLength * 3);
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    const material = baseMaterial.clone();
-    material.opacity = clamp(0.24 + sample.speedFactor * 0.42 + sample.heightRatio * 0.12, 0.26, 0.86);
-    material.color.copy(windHeightColor(sample.heightRatio));
-    const line = new THREE.Line(geometry, material);
-    line.renderOrder = 12;
-    group.add(line);
-    return { line, positions };
-  });
+  const geometry = new THREE.BufferGeometry();
+  const positionAttribute = new THREE.BufferAttribute(positions, 3);
+  positionAttribute.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute("position", positionAttribute);
+  geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+  const lines = new THREE.LineSegments(
+    geometry,
+    new THREE.LineBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    }),
+  );
+  lines.frustumCulled = false;
+  lines.renderOrder = 12;
+  group.add(lines);
 
   windFlowSystem = {
     volume,
     samples,
-    trails,
+    positions,
+    positionAttribute,
+    trailPoints: new Float32Array(trailLength * 3),
     trailLength,
     startedAt: performance.now(),
   };
@@ -1691,52 +1746,73 @@ function updateWindAnimation() {
   if (!windAnimationEnabled || !windFlowSystem) return;
   updateWeatherAlpha();
   const elapsed = (performance.now() - windFlowSystem.startedAt) / 1000;
-  const trailLength = windFlowSystem.trailLength;
+  const { samples, positions, trailPoints, trailLength } = windFlowSystem;
+  const segmentCount = trailLength - 1;
+  const floatsPerTrail = segmentCount * 6;
   const halfWidth = terrainWidth * 0.5;
   const halfDepth = terrainDepth * 0.5;
+  const speedScale = Math.max(1, windFlowSystem.volume.meta.speed_p95_ms * 0.52);
+  const maxJump = terrainWidth * 0.32;
 
-  windFlowSystem.samples.forEach((sample, index) => {
-    const trail = windFlowSystem.trails[index];
-    const positions = trail.positions;
+  for (let index = 0; index < samples.length; index += 1) {
+    const sample = samples[index];
     const wind = sampleWindVolume(windFlowSystem.volume, sample.x, sample.y, sample.z);
     const speed = Math.hypot(wind.x, wind.z);
-    const speedFactor = clamp(speed / Math.max(1, windFlowSystem.volume.meta.speed_p95_ms * 0.52), 0.12, 1.6);
+    const speedFactor = clamp(speed / speedScale, 0.12, 1.6);
     const cycle = 7 + speedFactor * 18;
     const trailStepSeconds = 0.1 + speedFactor * 0.7;
     const headTime = (elapsed + sample.phase * cycle) % cycle;
+    const phaseAngle = sample.phase * Math.PI * 2;
+    const bob = Math.sin(elapsed * 0.9 + sample.phase * 6.28) * 0.28;
     let visible = true;
-    let previous = null;
+    let previousX = 0;
+    let previousZ = 0;
+
     for (let step = 0; step < trailLength; step += 1) {
       const t = Math.max(0, headTime - step * trailStepSeconds);
-      const x = sample.x + wind.x * t + sample.offsetX * 0.5;
-      const z = sample.z + wind.z * t + sample.offsetZ * 0.5;
-      const curve = Math.sin(t * 0.72 + sample.phase * Math.PI * 2);
-      const cross = Math.cos(t * 0.53 + sample.phase * Math.PI * 2);
-      const xCurved = x + curve * 0.7;
-      const zCurved = z + cross * 0.45;
-      const y = sample.y + wind.y * t + Math.sin(elapsed * 0.9 + sample.phase * 6.28) * 0.28;
+      const xCurved = sample.x + wind.x * t + sample.offsetX * 0.5 + Math.sin(t * 0.72 + phaseAngle) * 0.7;
+      const zCurved = sample.z + wind.z * t + sample.offsetZ * 0.5 + Math.cos(t * 0.53 + phaseAngle) * 0.45;
+      const y = sample.y + wind.y * t + bob;
 
       if (
         xCurved < -halfWidth || xCurved > halfWidth
         || zCurved < -halfDepth || zCurved > halfDepth
         || y < windVolumeBaseY - 4 || y > windVolumeBaseY + windVolumeHeight + 8
-        || (previous && Math.hypot(xCurved - previous.x, zCurved - previous.z) > terrainWidth * 0.32)
+        || (step > 0 && Math.hypot(xCurved - previousX, zCurved - previousZ) > maxJump)
       ) {
         visible = false;
+        break;
       }
-      previous = { x: xCurved, z: zCurved };
+      previousX = xCurved;
+      previousZ = zCurved;
 
-      const offset = step * 3;
-      positions[offset] = xCurved;
-      positions[offset + 1] = y;
-      positions[offset + 2] = zCurved;
+      trailPoints[step * 3] = xCurved;
+      trailPoints[step * 3 + 1] = y;
+      trailPoints[step * 3 + 2] = zCurved;
     }
-    trail.line.geometry.attributes.position.needsUpdate = true;
-    trail.line.visible = visible;
-  });
+
+    const base = index * floatsPerTrail;
+    if (!visible) {
+      // Collapse the trail to zero-length segments, which draw nothing.
+      positions.fill(0, base, base + floatsPerTrail);
+      continue;
+    }
+    for (let segment = 0; segment < segmentCount; segment += 1) {
+      const from = segment * 3;
+      const to = base + segment * 6;
+      positions[to] = trailPoints[from];
+      positions[to + 1] = trailPoints[from + 1];
+      positions[to + 2] = trailPoints[from + 2];
+      positions[to + 3] = trailPoints[from + 3];
+      positions[to + 4] = trailPoints[from + 4];
+      positions[to + 5] = trailPoints[from + 5];
+    }
+  }
+  windFlowSystem.positionAttribute.needsUpdate = true;
 
   if (statusText) {
-    statusText.textContent = `3D wind volume trails | ${windFlowSystem.volume.meta.shape.z} pressure layers | F01/F02 interpolated`;
+    const text = `3D wind volume trails | ${windFlowSystem.volume.meta.shape.z} pressure layers | F01/F02 interpolated`;
+    if (statusText.textContent !== text) statusText.textContent = text;
   }
 }
 
@@ -1922,9 +1998,23 @@ function addPlaceholderClouds(group) {
   group.add(cloud);
 }
 
+// True when either forecast frame has a rainy cell. Uses the same cutoff as
+// rainParticleCells (strength 0.014 of 255).
+function rainPreviewHasRain() {
+  return (rainPreview?.frames ?? []).some((frame) => frame.values.some((value) => value > 3));
+}
+
 function addWeatherParticleLayer() {
   const group = new THREE.Group();
   group.name = "HRRR precipitation particles";
+
+  // Dry forecast: skip the particle and streak buffers entirely instead of
+  // submitting ~290k vertices for the shaders to discard.
+  if (!rainPreviewHasRain()) {
+    precipitationSystem = null;
+    scene.add(group);
+    return group;
+  }
 
   const seedData = createRainParticleSeeds(150000);
   const { positions, speeds, phases, sizes, rainHints } = seedData;
@@ -2075,77 +2165,96 @@ function addRainFieldTrails(group) {
 
   const trailLength = 22;
   const segmentCount = trailLength - 1;
-  const baseMaterial = new THREE.ShaderMaterial({
+  // All rain trails share one LineSegments object (one draw call); what used
+  // to be per-trail uniforms are per-vertex attributes.
+  const verticesPerTrail = segmentCount * 2;
+  const vertexCount = samples.length * verticesPerTrail;
+  const positions = new Float32Array(vertexCount * 3);
+  const fades = new Float32Array(vertexCount);
+  const opacities = new Float32Array(vertexCount);
+  const topYs = new Float32Array(vertexCount);
+  const colors = new Float32Array(vertexCount * 3);
+  const lightColor = new THREE.Color(0x8edcff);
+  const heavyColor = new THREE.Color(0xf7fdff);
+  const trailColor = new THREE.Color();
+
+  samples.forEach((sample, index) => {
+    const opacity = clamp(0.62 + sample.strength * 1.05, 0.66, 1.35);
+    const topY = clamp(8 + sample.strength * 14, 10, 22);
+    trailColor.copy(lightColor).lerp(heavyColor, clamp(sample.strength, 0, 1) * 0.48);
+    const base = index * verticesPerTrail;
+    for (let step = 0; step < segmentCount; step += 1) {
+      fades[base + step * 2] = Math.pow(1 - step / segmentCount, 1.35);
+      fades[base + step * 2 + 1] = Math.pow(1 - (step + 1) / segmentCount, 1.35);
+    }
+    for (let vertex = 0; vertex < verticesPerTrail; vertex += 1) {
+      opacities[base + vertex] = opacity;
+      topYs[base + vertex] = topY;
+      colors[(base + vertex) * 3] = trailColor.r;
+      colors[(base + vertex) * 3 + 1] = trailColor.g;
+      colors[(base + vertex) * 3 + 2] = trailColor.b;
+    }
+  });
+
+  const geometry = new THREE.BufferGeometry();
+  const positionAttribute = new THREE.BufferAttribute(positions, 3);
+  positionAttribute.setUsage(THREE.DynamicDrawUsage);
+  geometry.setAttribute("position", positionAttribute);
+  geometry.setAttribute("fade", new THREE.BufferAttribute(fades, 1));
+  geometry.setAttribute("trailOpacity", new THREE.BufferAttribute(opacities, 1));
+  geometry.setAttribute("trailTopY", new THREE.BufferAttribute(topYs, 1));
+  geometry.setAttribute("trailColor", new THREE.BufferAttribute(colors, 3));
+
+  const material = new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     uniforms: {
-      color: { value: new THREE.Color(0xbcecff) },
-      opacity: { value: 0.72 },
-      topY: { value: 48 },
       baseY: { value: 1.4 },
     },
     vertexShader: `
-      uniform float topY;
       uniform float baseY;
 
       attribute float fade;
-      varying float vFade;
+      attribute float trailOpacity;
+      attribute float trailTopY;
+      attribute vec3 trailColor;
+      varying float vAlpha;
       varying float vHeightFade;
+      varying vec3 vColor;
 
       void main() {
-        vFade = fade;
-        vHeightFade = smoothstep(topY, baseY, position.y);
+        vAlpha = trailOpacity * fade;
+        vColor = trailColor;
+        vHeightFade = smoothstep(trailTopY, baseY, position.y);
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
       }
     `,
     fragmentShader: `
       precision highp float;
 
-      uniform vec3 color;
-      uniform float opacity;
-      varying float vFade;
+      varying float vAlpha;
       varying float vHeightFade;
+      varying vec3 vColor;
 
       void main() {
         float topFadeIn = pow(vHeightFade, 2.4);
-        float alpha = opacity * vFade * topFadeIn;
+        float alpha = vAlpha * topFadeIn;
         if (alpha < 0.018) discard;
-        gl_FragColor = vec4(color, alpha);
+        gl_FragColor = vec4(vColor, alpha);
       }
     `,
   });
 
-  const trails = samples.map((sample) => {
-    const positions = new Float32Array(segmentCount * 2 * 3);
-    const fades = new Float32Array(segmentCount * 2);
-    for (let step = 0; step < segmentCount; step += 1) {
-      const headFade = 1 - step / segmentCount;
-      const tailFade = 1 - (step + 1) / segmentCount;
-      fades[step * 2] = Math.pow(headFade, 1.35);
-      fades[step * 2 + 1] = Math.pow(tailFade, 1.35);
-    }
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    geometry.setAttribute("fade", new THREE.BufferAttribute(fades, 1));
-    const material = baseMaterial.clone();
-    material.uniforms = THREE.UniformsUtils.clone(baseMaterial.uniforms);
-    material.uniforms.opacity.value = clamp(0.62 + sample.strength * 1.05, 0.66, 1.35);
-    material.uniforms.topY.value = clamp(8 + sample.strength * 14, 10, 22);
-    material.uniforms.color.value = new THREE.Color(0x8edcff).lerp(
-      new THREE.Color(0xf7fdff),
-      clamp(sample.strength, 0, 1) * 0.48,
-    );
-    const line = new THREE.LineSegments(geometry, material);
-    line.frustumCulled = false;
-    line.renderOrder = 13;
-    group.add(line);
-    return { line, positions };
-  });
+  const lines = new THREE.LineSegments(geometry, material);
+  lines.frustumCulled = false;
+  lines.renderOrder = 13;
+  group.add(lines);
 
   rainFlowSystem = {
     samples,
-    trails,
+    positions,
+    positionAttribute,
     trailLength,
     startedAt: performance.now(),
     wind: new THREE.Vector2(-0.7, 0.28),
@@ -2669,13 +2778,13 @@ function updateRainFieldAnimation() {
   const trailLength = rainFlowSystem.trailLength;
   const tailDivisor = Math.max(1, trailLength - 1);
   const samples = rainFlowSystem.samples;
-  const trails = rainFlowSystem.trails;
+  const positions = rainFlowSystem.positions;
+  const floatsPerTrail = (trailLength - 1) * 6;
   const baseY = 1.4;
 
   for (let index = 0; index < samples.length; index += 1) {
     const sample = samples[index];
-    const trail = trails[index];
-    const positions = trail.positions;
+    const base = index * floatsPerTrail;
     const topY = clamp(8 + sample.strength * 14, 10, 22);
     const span = topY - baseY;
     const head = topY - ((elapsed * sample.speed * 15 + sample.phase * span) % span);
@@ -2692,25 +2801,28 @@ function updateRainFieldAnimation() {
 
       if (x < -halfWidth || x > halfWidth || z < -halfDepth || z > halfDepth) {
         visible = false;
+        break;
       }
 
       if (step > 0) {
-        const prevOffset = (step - 1) * 6 + 3;
+        const prevOffset = base + (step - 1) * 6 + 3;
         positions[prevOffset] = x;
         positions[prevOffset + 1] = y;
         positions[prevOffset + 2] = z;
       }
       if (step < trailLength - 1) {
-        const offset = step * 6;
+        const offset = base + step * 6;
         positions[offset] = x;
         positions[offset + 1] = y;
         positions[offset + 2] = z;
       }
     }
 
-    trail.line.geometry.attributes.position.needsUpdate = true;
-    trail.line.visible = visible;
+    // Collapse an off-map trail to zero-length segments, which draw nothing.
+    if (!visible) positions.fill(0, base, base + floatsPerTrail);
   }
+
+  rainFlowSystem.positionAttribute.needsUpdate = true;
 }
 
 function updateWeatherAlpha() {
@@ -2992,8 +3104,12 @@ function updateDirectionLabels() {
     if (length < 0.001) return;
     dx /= length;
     dy /= length;
-    const left = clamp(width * 0.5 + dx * radius, margin, width - margin);
-    const top = clamp(height * 0.5 + dy * radius, margin, height - margin);
+    const left = clamp(width * 0.5 + dx * radius, margin, width - margin).toFixed(1);
+    const top = clamp(height * 0.5 + dy * radius, margin, height - margin).toFixed(1);
+    // Skip the style writes (and the layout they trigger) while the camera is still.
+    const placement = `${left},${top}`;
+    if (label.dataset.placement === placement) return;
+    label.dataset.placement = placement;
     label.style.left = `${left}px`;
     label.style.top = `${top}px`;
   });
