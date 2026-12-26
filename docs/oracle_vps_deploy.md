@@ -14,8 +14,7 @@ only serve frontend/static files; they are not a good fit for GRIB decoding.
   data/
 ```
 
-Nginx can serve `/opt/weather3d` directly, or the VPS can build the files and
-sync the compact output to Cloudflare R2.
+Nginx serves `/opt/weather3d` directly.
 
 ## Install
 

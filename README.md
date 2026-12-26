@@ -53,16 +53,11 @@ region in `scripts/regions.json` from a single GRIB download and decode. Frames 
 resampled from the native HRRR Lambert grid onto a regular lon/lat grid, and
 winds are rotated to true east/north components.
 
-## Lowest-Cost Deployment
+## Deployment
 
-The deployment scaffold for hourly HRRR updates is in
-[`docs/lowest_cost_deploy.md`](docs/lowest_cost_deploy.md). It uses GitHub
-Actions to build the latest browser-ready HRRR assets and publishes only the
-static frontend plus compact weather files, not raw GRIB data.
-
-If you already have an Oracle VPS, use
-[`docs/oracle_vps_deploy.md`](docs/oracle_vps_deploy.md) instead. The VPS is a
-better fit for the hourly Python HRRR processing job.
+The hourly HRRR job runs on the server itself, from a systemd timer; see
+[`docs/oracle_vps_deploy.md`](docs/oracle_vps_deploy.md). Raw GRIB data stays
+on the server; browsers only fetch the compact files it produces.
 
 For a single Oracle VPS that runs HRRR processing and serves the frontend/API
 over nginx, use [`docs/oracle_vps_server.md`](docs/oracle_vps_server.md).
