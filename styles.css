@@ -331,12 +331,6 @@ button[aria-pressed="true"] {
   background: linear-gradient(90deg, #d8b365, #f5f5f5, #5ab4ac);
 }
 
-.legend .contour {
-  background: transparent;
-  border: 2px solid rgba(255, 255, 255, 0.8);
-  box-sizing: border-box;
-}
-
 .control-pair {
   display: flex;
   gap: 16px;

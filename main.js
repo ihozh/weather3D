@@ -609,6 +609,7 @@ function buildTerrain() {
         color: 0xffffff,
       });
 
+  if (vectorWaterMaskTexture) surfaceUniforms.surfaceSeaMask.value = vectorWaterMaskTexture;
   applySurfaceTint(material);
   terrainMesh = new THREE.Mesh(geometry, material);
   terrainMesh.receiveShadow = true;
@@ -2959,11 +2960,6 @@ function bindControls() {
     updateCropLayerVisibility();
   });
 
-  document.getElementById("toggleContours")?.addEventListener("change", (event) => {
-    surfaceUniforms.contourOpacity.value = event.target.checked ? 1 : 0;
-    rebuildIsolineLabels();
-  });
-
   document.getElementById("toggleCloudLayer").addEventListener("change", (event) => {
     if (cloudLayer) cloudLayer.visible = event.target.checked;
   });
@@ -3173,7 +3169,6 @@ const SURFACE_FIELDS = {
     // than this many degrees.
     minSpan: 8,
     lineStep: 2,
-    lineLabel: "Isotherms (every 2°F)",
     lineText: (level) => `${level}°`,
     label: (value) => `${Math.round(value)}°F (${Math.round((value - 32) / 1.8)}°C)`,
   },
@@ -3184,7 +3179,6 @@ const SURFACE_FIELDS = {
     toDisplay: (stored) => stored,
     fixedRange: [0, 100],
     lineStep: 5,
-    lineLabel: "Humidity lines (every 5%)",
     lineText: (level) => `${level}%`,
     label: (value) => `${Math.round(value)}%`,
   },
@@ -3210,6 +3204,9 @@ const surfaceUniforms = {
   surfaceOpacity: { value: 0 },
   surfaceStops: { value: SURFACE_FIELDS.temperature.stops.map((hex) => new THREE.Color(hex)) },
   contourOpacity: { value: 1 },
+  // Red channel is 1 over the sea (the region's water mask); the field is
+  // only drawn on land.
+  surfaceSeaMask: { value: createSurfaceTexture(new Uint8Array([0]), 1, 1) },
   // Display values (degrees F, percent) at texture values 0 and 1.
   surfaceRange: { value: new THREE.Vector2(0, 1) },
   // Spacing of the isolines, in display units.
@@ -3236,6 +3233,7 @@ function applySurfaceTint(material) {
         `#include <common>
         varying vec2 vSurfaceUv;
         uniform float contourOpacity;
+        uniform sampler2D surfaceSeaMask;
         uniform vec2 surfaceRange;
         uniform float surfaceStep;
         uniform sampler2D surfaceMap0;
@@ -3247,7 +3245,8 @@ function applySurfaceTint(material) {
       .replace(
         "#include <map_fragment>",
         `#include <map_fragment>
-        if (surfaceOpacity > 0.0) {
+        float surfaceLand = 1.0 - smoothstep(0.35, 0.65, texture2D(surfaceSeaMask, vSurfaceUv).r);
+        if (surfaceOpacity > 0.0 && surfaceLand > 0.0) {
           float surfaceValue = mix(
             texture2D(surfaceMap0, vSurfaceUv).r,
             texture2D(surfaceMap1, vSurfaceUv).r,
@@ -3259,7 +3258,7 @@ function applySurfaceTint(material) {
           surfaceColor = mix(surfaceColor, surfaceStops[2], clamp(surfaceScaled - 1.0, 0.0, 1.0));
           surfaceColor = mix(surfaceColor, surfaceStops[3], clamp(surfaceScaled - 2.0, 0.0, 1.0));
           surfaceColor = mix(surfaceColor, surfaceStops[4], clamp(surfaceScaled - 3.0, 0.0, 1.0));
-          diffuseColor.rgb = mix(diffuseColor.rgb, surfaceColor, surfaceOpacity);
+          diffuseColor.rgb = mix(diffuseColor.rgb, surfaceColor, surfaceOpacity * surfaceLand);
 
           // Isolines of the shown field: a thin line every surfaceStep, a
           // stronger one every fifth.
@@ -3274,7 +3273,7 @@ function applySurfaceTint(material) {
               * (1.0 - smoothstep(0.2, 0.5, minorWidth));
             float majorLine = (1.0 - smoothstep(0.0, 1.5, abs(fract(majorLevel - 0.5) - 0.5) / majorWidth))
               * (1.0 - smoothstep(0.2, 0.5, majorWidth));
-            float contour = max(minorLine * 0.5, majorLine * 0.85) * contourOpacity;
+            float contour = max(minorLine * 0.5, majorLine * 0.85) * contourOpacity * surfaceLand;
             // Dark lines on the pale middle of the colour scale, light elsewhere.
             float surfaceLuma = dot(surfaceColor, vec3(0.2126, 0.7152, 0.0722));
             vec3 lineColor = vec3(1.0 - smoothstep(0.4, 0.6, surfaceLuma));
@@ -3301,6 +3300,26 @@ async function loadSurfaceFields() {
   }
 }
 
+// The sea part of the water mask, read back once for label placement and
+// for the colour range. u runs west to east, v south to north.
+let seaMaskPixels = null;
+function isSeaAt(u, v) {
+  const image = vectorWaterMaskTexture?.image;
+  if (!image) return false;
+  if (!seaMaskPixels) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = Math.max(1, Math.round((512 * image.height) / image.width));
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    seaMaskPixels = context.getImageData(0, 0, canvas.width, canvas.height);
+  }
+  const { width, height, data } = seaMaskPixels;
+  const px = Math.min(width - 1, Math.max(0, Math.floor(u * width)));
+  const py = Math.min(height - 1, Math.max(0, Math.floor((1 - v) * height)));
+  return data[(py * width + px) * 4] > 127;
+}
+
 function setSurfaceData(data) {
   surfaceData = data;
   refreshSurfaceLayer();
@@ -3323,9 +3342,18 @@ function refreshSurfaceLayer() {
   }
 
   const frames = surfaceData.frames.map((frame) => frame[field.key].map(field.toDisplay));
+  const { x: width, y: height } = surfaceData.frames[0].shape;
   let [low, high] = field.fixedRange ?? [Infinity, -Infinity];
   if (!field.fixedRange) {
-    frames.forEach((values) => values.forEach((value) => {
+    // Only land is drawn, so only land sets the range (the sea is often far
+    // warmer or colder and would flatten the colours on land).
+    const land = frames[0].map((_, index) => !isSeaAt(
+      ((index % width) + 0.5) / width,
+      (Math.floor(index / width) + 0.5) / height,
+    ));
+    const useAll = !land.some(Boolean);
+    frames.forEach((values) => values.forEach((value, index) => {
+      if (!useAll && !land[index]) return;
       if (value < low) low = value;
       if (value > high) high = value;
     }));
@@ -3338,7 +3366,6 @@ function refreshSurfaceLayer() {
     }
   }
 
-  const { x: width, y: height } = surfaceData.frames[0].shape;
   ["surfaceMap0", "surfaceMap1"].forEach((name, index) => {
     const bytes = Uint8Array.from(frames[index], (value) => Math.round(clamp01((value - low) / (high - low)) * 255));
     surfaceUniforms[name].value.dispose();
@@ -3348,8 +3375,6 @@ function refreshSurfaceLayer() {
   surfaceUniforms.surfaceOpacity.value = SURFACE_OPACITY;
   surfaceUniforms.surfaceRange.value.set(low, high);
   surfaceUniforms.surfaceStep.value = field.lineStep;
-  const lineLabel = document.getElementById("contourLabel");
-  if (lineLabel) lineLabel.textContent = field.lineLabel;
   rebuildIsolineLabels();
 
   if (legend) {
@@ -3403,6 +3428,7 @@ function findIsolineLabelSpots(values, width, height, step) {
   const accept = (x, y, level) => {
     if (spots.length >= ISOLINE_LABEL_MAX) return;
     if (x < margin || y < margin || x > width - 1 - margin || y > height - 1 - margin) return;
+    if (isSeaAt((x + 0.5) / width, (y + 0.5) / height)) return;
     for (const spot of spots) {
       const gap = spot.level === level ? sameLevelGap : anyLevelGap;
       if (Math.hypot(spot.x - x, spot.y - y) < gap) return;
