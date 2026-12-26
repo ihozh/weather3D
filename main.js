@@ -187,7 +187,6 @@ async function boot() {
   if (windVolume) applyCloudWindProfile(windVolume);
   precipitationLayer = addWeatherParticleLayer();
 
-  addScaleLabels();
   bindControls();
   updateCropLayerVisibility();
   resize();
@@ -2898,13 +2897,6 @@ function setupRegionUi() {
       }),
     );
   }
-}
-
-function addScaleLabels() {
-  const label = document.querySelector(".map-label") || document.createElement("div");
-  label.className = "map-label";
-  label.textContent = `${activeRegion.stationNetwork} coordinates | ${mesonetStations.length} stations`;
-  document.body.appendChild(label);
 }
 
 function bindControls() {

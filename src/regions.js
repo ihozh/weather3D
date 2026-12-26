@@ -36,7 +36,6 @@ export const regions = {
     id: "alabama",
     name: "South Alabama",
     title: "South Alabama Agricultural Digital Twin",
-    stationNetwork: "South Alabama Mesonet",
     bounds: { west: -88.75, south: 30.14, east: -85.65, north: 31.4 },
     // ~297 km x 139 km on the ground; true aspect ratio.
     terrainWidth: 230,
@@ -78,7 +77,6 @@ export const regions = {
     id: "longisland",
     name: "Long Island",
     title: "Long Island Agricultural Digital Twin",
-    stationNetwork: "NYS Mesonet",
     bounds: { west: -74.06, south: 40.5, east: -71.8, north: 41.2 },
     // ~190 km x 78 km on the ground; keep the true aspect ratio.
     terrainWidth: 230,

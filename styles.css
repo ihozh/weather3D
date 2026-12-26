@@ -56,19 +56,6 @@ button[aria-pressed="true"] {
   background: rgba(167, 211, 125, 0.18);
 }
 
-.map-label {
-  position: absolute;
-  left: 20px;
-  bottom: 20px;
-  padding: 10px 12px;
-  border: 1px solid rgba(220, 235, 206, 0.18);
-  border-radius: 8px;
-  background: rgba(8, 16, 13, 0.76);
-  color: #e9efe4;
-  font-size: 13px;
-  pointer-events: none;
-}
-
 .map-direction {
   position: absolute;
   z-index: 2;
