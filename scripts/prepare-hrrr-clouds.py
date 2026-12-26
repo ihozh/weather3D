@@ -60,6 +60,17 @@ VARIABLES = {
         "aliases": ["w", "vvel", "vertical_velocity"],
         "units": "Pa s-1",
     },
+    # Single-level fields at 2 m above ground; stored with one level.
+    "temperature_2m": {
+        "grib_search": r":TMP:2 m above ground:",
+        "aliases": ["t2m", "2t"],
+        "units": "degC",
+    },
+    "humidity_2m": {
+        "grib_search": r":RH:2 m above ground:",
+        "aliases": ["r2", "2r"],
+        "units": "%",
+    },
 }
 
 
@@ -512,6 +523,10 @@ def regrid_region(
 
     target_lon, target_lat = target_grid(region)
     nearest = nearest_source_index(coords["latitude"], coords["longitude"], target_lat, target_lon)
+
+    # Kelvin would lose precision in float16 (0.25 K steps near 290 K).
+    if "temperature_2m" in native:
+        native["temperature_2m"] = native["temperature_2m"] - 273.15
 
     arrays = {}
     for canonical_name, values in native.items():

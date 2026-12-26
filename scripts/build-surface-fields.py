@@ -1,0 +1,73 @@
+#!/usr/bin/env python3
+"""Build browser-ready 2 m temperature and humidity grids from prepared HRRR frames."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+
+# name in the frame file -> (name in the output, scale applied before rounding)
+FIELDS = {
+    "temperature_2m": ("temperature_c10", 10.0),  # tenths of a degree Celsius
+    "humidity_2m": ("humidity_pct", 1.0),  # whole percent
+}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Create browser surface-field JSON from HRRR frames.")
+    parser.add_argument(
+        "--frames",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="Prepared HRRR NPZ frames, in forecast-hour order.",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=Path("data/weather/hrrr/surface.json"),
+        help="Output surface-field JSON.",
+    )
+    return parser.parse_args()
+
+
+def frame_payload(path: Path) -> dict | None:
+    frame = np.load(path)
+    if any(name not in frame.files for name in FIELDS):
+        return None
+    payload: dict = {"source": str(path)}
+    for name, (out_name, scale) in FIELDS.items():
+        # One level, rows south to north.
+        values = np.nan_to_num(frame[name].astype("float32")[0], nan=0.0)
+        payload["shape"] = {"y": int(values.shape[0]), "x": int(values.shape[1])}
+        payload[out_name] = np.round(values * scale).astype("int32").reshape(-1).tolist()
+    return payload
+
+
+def main() -> None:
+    args = parse_args()
+    frames = [frame_payload(path) for path in args.frames]
+    if any(frame is None for frame in frames):
+        # Frames prepared without the 2 m fields: leave no stale file behind.
+        args.out.unlink(missing_ok=True)
+        print("Frames carry no 2 m temperature/humidity; skipped", args.out)
+        return
+    payload = {"schema": "hrrr-surface/v0", "frames": frames}
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    temps = [np.array(frame["temperature_c10"]) / 10 for frame in frames]
+    print(
+        "Wrote",
+        args.out,
+        "temperature C",
+        [(float(t.min()), float(t.max())) for t in temps],
+        "humidity %",
+        [(min(frame["humidity_pct"]), max(frame["humidity_pct"])) for frame in frames],
+    )
+
+
+if __name__ == "__main__":
+    main()

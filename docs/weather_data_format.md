@@ -85,6 +85,21 @@ The current renderer loads it as a `THREE.Data3DTexture` and raymarches the
 volume in the terrain scene. This path uses `cloud_water` now and will include
 `cloud_ice` automatically if that field exists in the prepared NPZ.
 
+## Surface Fields
+
+`scripts/build-surface-fields.py` writes the 2 m air temperature and relative
+humidity of every prepared frame into one small JSON file:
+
+```text
+data/weather/hrrr/surface.json
+  frames[i].shape            { y, x }
+  frames[i].temperature_c10  tenths of a degree Celsius, rows south to north
+  frames[i].humidity_pct     whole percent, same layout
+```
+
+The frontend mixes the selected field into the ground colour and blends the
+two frames around the current time, like the clouds.
+
 ## Current Command
 
 Dry-run, no network:

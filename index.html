@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Agricultural Digital Twin</title>
-    <link rel="stylesheet" href="./styles.css?v=regions-1" />
+    <link rel="stylesheet" href="./styles.css?v=surface-1" />
   </head>
   <body>
     <main id="app">
@@ -37,6 +37,26 @@
             <button id="viewLow" type="button">Low</button>
             <button id="viewTop" type="button">Top</button>
           </div>
+          <!-- Air temperature / relative humidity at 2 m; one at a time. -->
+          <div class="control-pair">
+            <label class="control-row">
+              <input id="toggleTemperature" type="checkbox" checked />
+              <span><i class="temperature"></i>Temperature</span>
+            </label>
+            <label class="control-row">
+              <input id="toggleHumidity" type="checkbox" />
+              <span><i class="humidity"></i>Humidity</span>
+            </label>
+          </div>
+          <div id="surfaceLegend" class="surface-legend" hidden>
+            <div id="surfaceLegendBar" class="surface-legend-bar"></div>
+            <div class="surface-legend-scale">
+              <span id="surfaceLegendMin"></span>
+              <span id="surfaceLegendMid"></span>
+              <span id="surfaceLegendMax"></span>
+            </div>
+          </div>
+          <div class="legend-divider"></div>
           <label class="control-row">
             <input id="toggleStations" type="checkbox" checked />
             <span><i class="station"></i><span id="stationNetworkLabel">Mesonet stations</span></span>
@@ -79,6 +99,6 @@
     </script>
     <!-- Dev: ./main.js (un-bundled, hot edits) -->
     <!-- Prod: ./dist/main.min.js (run scripts/build.sh first) -->
-    <script type="module" src="./main.js?v=autorefresh-1"></script>
+    <script type="module" src="./main.js?v=surface-1"></script>
   </body>
 </html>

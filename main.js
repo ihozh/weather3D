@@ -105,6 +105,10 @@ let precipitationSystem = null;
 let rainFlowSystem = null;
 let rainPreview = null;
 let rainLayerRebuildTimer = 0;
+// 2 m temperature / humidity of the two shown frames, and which one is drawn
+// on the ground: "temperature", "humidity" or null.
+let surfaceData = null;
+let surfaceMode = "temperature";
 let lastFrameTime = performance.now();
 
 // The cloud volume is raymarched into a half-resolution buffer and composited
@@ -166,12 +170,14 @@ async function boot() {
   addRegionFrame();
   stationLayer = addMesonetStations();
 
-  const [csbResult, cloudResult, windResult, rainResult] = await Promise.all([
+  const [csbResult, cloudResult, windResult, rainResult, surfaceResult] = await Promise.all([
     addCsbBoundaryLayer(),
     addHrrrCloudPreviewLayer(),
     addHrrrWindPreviewLayer(),
     loadRainPreview(),
+    loadSurfaceFields(),
   ]);
+  setSurfaceData(surfaceResult);
   csbLayer = csbResult;
   cloudLayer = cloudResult;
   windLayer = windResult;
@@ -601,6 +607,7 @@ function buildTerrain() {
         color: 0xffffff,
       });
 
+  applySurfaceTint(material);
   terrainMesh = new THREE.Mesh(geometry, material);
   terrainMesh.receiveShadow = true;
   scene.add(terrainMesh);
@@ -2945,6 +2952,22 @@ function bindControls() {
     if (cloudLayer) cloudLayer.visible = event.target.checked;
   });
 
+  // Temperature and humidity share the ground, so only one shows at a time.
+  const surfaceToggles = {
+    temperature: document.getElementById("toggleTemperature"),
+    humidity: document.getElementById("toggleHumidity"),
+  };
+  Object.entries(surfaceToggles).forEach(([mode, input]) => {
+    input?.addEventListener("change", () => {
+      if (input.checked) {
+        Object.values(surfaceToggles).forEach((other) => {
+          if (other && other !== input) other.checked = false;
+        });
+      }
+      setSurfaceMode(input.checked ? mode : null);
+    });
+  });
+
   document.getElementById("togglePrecipLayer").addEventListener("change", (event) => {
     if (precipitationLayer) precipitationLayer.visible = event.target.checked;
   });
@@ -3050,9 +3073,15 @@ async function reloadWeather() {
   let cloud;
   let wind;
   let rain;
+  let surface;
   try {
     await loadWeatherManifest();
-    [cloud, wind, rain] = await Promise.all([loadCloudVolume(), loadWindVolume(), loadRainPreview()]);
+    [cloud, wind, rain, surface] = await Promise.all([
+      loadCloudVolume(),
+      loadWindVolume(),
+      loadRainPreview(),
+      loadSurfaceFields(),
+    ]);
     if (!rain) throw new Error("HRRR rain preview unavailable");
   } catch (error) {
     weatherFrames = previous.frames;
@@ -3103,11 +3132,175 @@ async function reloadWeather() {
       .forEach((texture) => texture?.dispose());
   }
   rainPreview = rain;
+  setSurfaceData(surface);
 
   updateWeatherAlpha();
   applyCloudWindProfile(windVolume);
   rebuildRainLayer();
   syncWeatherTimeControl();
+}
+
+// ---- 2 m temperature / humidity ------------------------------------------
+// The field is mixed into the ground materials' base colour (terrain and
+// detail patch alike), so it follows the relief exactly and adds no geometry.
+
+const SURFACE_FIELDS = {
+  temperature: {
+    key: "temperature_c10",
+    // Blue (cold) to red (warm).
+    stops: ["#313695", "#74add1", "#ffffbf", "#f46d43", "#a50026"],
+    // Stored as tenths of a degree Celsius; shown in Fahrenheit.
+    toDisplay: (stored) => (stored / 10) * 1.8 + 32,
+    // The range follows the data so local contrasts show, never narrower
+    // than this many degrees.
+    minSpan: 8,
+    label: (value) => `${Math.round(value)}°F (${Math.round((value - 32) / 1.8)}°C)`,
+  },
+  humidity: {
+    key: "humidity_pct",
+    // Brown (dry) to teal (humid).
+    stops: ["#8c510a", "#d8b365", "#f5f5f5", "#5ab4ac", "#01665e"],
+    toDisplay: (stored) => stored,
+    fixedRange: [0, 100],
+    label: (value) => `${Math.round(value)}%`,
+  },
+};
+const SURFACE_OPACITY = 0.5;
+
+function createSurfaceTexture(bytes, width, height) {
+  const texture = new THREE.DataTexture(bytes, width, height, THREE.RedFormat, THREE.UnsignedByteType);
+  texture.colorSpace = THREE.NoColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.wrapS = THREE.ClampToEdgeWrapping;
+  texture.wrapT = THREE.ClampToEdgeWrapping;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+// Shared by every ground material, so one update reaches them all.
+const surfaceUniforms = {
+  surfaceMap0: { value: createSurfaceTexture(new Uint8Array([0]), 1, 1) },
+  surfaceMap1: { value: createSurfaceTexture(new Uint8Array([0]), 1, 1) },
+  surfaceBlend: { value: 0 },
+  surfaceOpacity: { value: 0 },
+  surfaceStops: { value: SURFACE_FIELDS.temperature.stops.map((hex) => new THREE.Color(hex)) },
+};
+
+function applySurfaceTint(material) {
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, surfaceUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec2 vSurfaceUv;")
+      .replace(
+        "#include <project_vertex>",
+        `#include <project_vertex>
+        vec4 surfaceWorld = modelMatrix * vec4(transformed, 1.0);
+        vSurfaceUv = vec2(
+          surfaceWorld.x / ${terrainWidth.toFixed(1)} + 0.5,
+          0.5 - surfaceWorld.z / ${terrainDepth.toFixed(1)}
+        );`,
+      );
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        "#include <common>",
+        `#include <common>
+        varying vec2 vSurfaceUv;
+        uniform sampler2D surfaceMap0;
+        uniform sampler2D surfaceMap1;
+        uniform float surfaceBlend;
+        uniform float surfaceOpacity;
+        uniform vec3 surfaceStops[5];`,
+      )
+      .replace(
+        "#include <map_fragment>",
+        `#include <map_fragment>
+        if (surfaceOpacity > 0.0) {
+          float surfaceValue = mix(
+            texture2D(surfaceMap0, vSurfaceUv).r,
+            texture2D(surfaceMap1, vSurfaceUv).r,
+            surfaceBlend
+          );
+          float surfaceScaled = clamp(surfaceValue, 0.0, 1.0) * 4.0;
+          vec3 surfaceColor = surfaceStops[0];
+          surfaceColor = mix(surfaceColor, surfaceStops[1], clamp(surfaceScaled, 0.0, 1.0));
+          surfaceColor = mix(surfaceColor, surfaceStops[2], clamp(surfaceScaled - 1.0, 0.0, 1.0));
+          surfaceColor = mix(surfaceColor, surfaceStops[3], clamp(surfaceScaled - 2.0, 0.0, 1.0));
+          surfaceColor = mix(surfaceColor, surfaceStops[4], clamp(surfaceScaled - 3.0, 0.0, 1.0));
+          diffuseColor.rgb = mix(diffuseColor.rgb, surfaceColor, surfaceOpacity);
+        }`,
+      );
+  };
+}
+
+async function loadSurfaceFields() {
+  try {
+    const response = await fetch(weatherUrl("surface.json"), { cache: "no-store" });
+    if (!response.ok) throw new Error(`HRRR surface fields request failed: ${response.status}`);
+    const payload = await response.json();
+    // One frame per forecast frame of the cycle, in the same order.
+    const frames = payload.frames ?? [];
+    const frame0 = frames[weatherFramePair.index] ?? frames[0];
+    if (!frame0) throw new Error("HRRR surface fields have no frames");
+    return { frames: [frame0, frames[weatherFramePair.index + 1] ?? frame0] };
+  } catch (error) {
+    console.warn("HRRR temperature/humidity unavailable.", error);
+    return null;
+  }
+}
+
+function setSurfaceData(data) {
+  surfaceData = data;
+  refreshSurfaceLayer();
+}
+
+function setSurfaceMode(mode) {
+  surfaceMode = mode;
+  refreshSurfaceLayer();
+}
+
+// Rebuild the two textures and the legend for the selected field.
+function refreshSurfaceLayer() {
+  const legend = document.getElementById("surfaceLegend");
+  const field = SURFACE_FIELDS[surfaceMode];
+  if (!field || !surfaceData) {
+    surfaceUniforms.surfaceOpacity.value = 0;
+    if (legend) legend.hidden = true;
+    return;
+  }
+
+  const frames = surfaceData.frames.map((frame) => frame[field.key].map(field.toDisplay));
+  let [low, high] = field.fixedRange ?? [Infinity, -Infinity];
+  if (!field.fixedRange) {
+    frames.forEach((values) => values.forEach((value) => {
+      if (value < low) low = value;
+      if (value > high) high = value;
+    }));
+    low = Math.floor(low);
+    high = Math.ceil(high);
+    const missing = field.minSpan - (high - low);
+    if (missing > 0) {
+      low -= Math.floor(missing / 2);
+      high += Math.ceil(missing / 2);
+    }
+  }
+
+  const { x: width, y: height } = surfaceData.frames[0].shape;
+  ["surfaceMap0", "surfaceMap1"].forEach((name, index) => {
+    const bytes = Uint8Array.from(frames[index], (value) => Math.round(clamp01((value - low) / (high - low)) * 255));
+    surfaceUniforms[name].value.dispose();
+    surfaceUniforms[name].value = createSurfaceTexture(bytes, width, height);
+  });
+  surfaceUniforms.surfaceStops.value = field.stops.map((hex) => new THREE.Color(hex));
+  surfaceUniforms.surfaceOpacity.value = SURFACE_OPACITY;
+
+  if (legend) {
+    legend.hidden = false;
+    document.getElementById("surfaceLegendBar").style.background = `linear-gradient(90deg, ${field.stops.join(", ")})`;
+    document.getElementById("surfaceLegendMin").textContent = field.label(low);
+    document.getElementById("surfaceLegendMid").textContent = field.label((low + high) / 2);
+    document.getElementById("surfaceLegendMax").textContent = field.label(high);
+  }
 }
 
 function scheduleRainLayerRebuild() {
@@ -3279,6 +3472,7 @@ function updateWeatherAlpha() {
     ? (nowMs - weatherFrameTimes.startMs) / frameDurationMs
     : 0;
   currentWeatherAlpha = clamp(rawAlpha, 0, 1);
+  surfaceUniforms.surfaceBlend.value = currentWeatherAlpha;
   if (weatherFrameTimes && weatherTimeLabel) {
     updateWeatherTimeLabel(clamp(nowMs, weatherFrameTimes.startMs, weatherFrameTimes.endMs));
   }
@@ -3473,6 +3667,7 @@ function buildDetailPatch(bounds, texture) {
     polygonOffsetUnits: -1,
   });
 
+  applySurfaceTint(material);
   const patch = new THREE.Mesh(geometry, material);
   patch.position.set(centerX, 0, centerZ);
   patch.receiveShadow = true;

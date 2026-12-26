@@ -96,6 +96,12 @@ while read -r REGION_ID OUT WEST SOUTH EAST NORTH; do
   for FXX in ${FORECAST_HOURS}; do
     RAIN_FRAMES+=("${OUT}/${CYCLE}/f$(printf "%02d" "${FXX}").npz")
   done
+  ${PYTHON_BIN} scripts/build-surface-fields.py \
+    --frames "${RAIN_FRAMES[@]}" \
+    --out "${OUT}/surface.json"
+
+  # Keep the rain preview last: the browser takes it as the sign that every
+  # file of the new cycle has been written.
   ${PYTHON_BIN} scripts/build-rain-preview.py \
     --frames "${RAIN_FRAMES[@]}" \
     --out "${OUT}/rain-preview.json"
