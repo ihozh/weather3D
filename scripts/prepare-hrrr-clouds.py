@@ -27,54 +27,64 @@ DEFAULT_REGION = {
 
 DEFAULT_FORECAST_HOURS = [1, 2, 3]
 
-# HRRR pressure-level product names vary by Herbie/cfgrib normalization, so the
-# manifest keeps both display names and GRIB search fragments.
+# What to take from the HRRR pressure-level product. "grib_search" selects the
+# messages to download; "param" (discipline, category, number) and "level"
+# (type, value; None for every pressure level) identify them in the file.
 VARIABLES = {
     "cloud_water": {
         "grib_search": r":CLMR:",
-        "aliases": ["clmr", "clwmr", "qcloud", "cloud_mixing_ratio"],
+        "param": (0, 1, 22),
+        "level": ("isobaricInhPa", None),
         "units": "kg kg-1",
     },
     "cloud_ice": {
         "grib_search": r":CIMIXR:",
-        "aliases": ["cimixr", "icmr", "cice", "qice", "ice_mixing_ratio", "unknown"],
+        "param": (0, 1, 82),
+        "level": ("isobaricInhPa", None),
         "units": "kg kg-1",
     },
     "rain_water": {
         "grib_search": r":RWMR:",
-        "aliases": ["rwmr", "qrain", "rain_mixing_ratio"],
+        "param": (0, 1, 24),
+        "level": ("isobaricInhPa", None),
         "units": "kg kg-1",
     },
     "u_wind": {
         "grib_search": r":UGRD:",
-        "aliases": ["u", "u_wind", "ugrd"],
+        "param": (0, 2, 2),
+        "level": ("isobaricInhPa", None),
         "units": "m s-1",
     },
     "v_wind": {
         "grib_search": r":VGRD:",
-        "aliases": ["v", "v_wind", "vgrd"],
+        "param": (0, 2, 3),
+        "level": ("isobaricInhPa", None),
         "units": "m s-1",
     },
     "vertical_velocity": {
         "grib_search": r":VVEL:",
-        "aliases": ["w", "vvel", "vertical_velocity"],
+        "param": (0, 2, 8),
+        "level": ("isobaricInhPa", None),
         "units": "Pa s-1",
     },
     # Single-level fields at 2 m above ground; stored with one level.
     "temperature_2m": {
         "grib_search": r":TMP:2 m above ground:",
-        "aliases": ["t2m", "2t"],
+        "param": (0, 0, 0),
+        "level": ("heightAboveGround", 2),
         "units": "degC",
     },
     "humidity_2m": {
         "grib_search": r":RH:2 m above ground:",
-        "aliases": ["r2", "2r"],
+        "param": (0, 1, 1),
+        "level": ("heightAboveGround", 2),
         "units": "%",
     },
     # 1 where the model grid point is land, 0 where it is water.
     "land_mask": {
         "grib_search": r":LAND:surface:",
-        "aliases": ["lsm", "land"],
+        "param": (2, 0, 0),
+        "level": ("surface", None),
         "units": "1",
     },
 }
@@ -325,42 +335,34 @@ def prepare_with_herbie(targets: list[tuple[dict, Path]], download_only: bool) -
 def pack_grib_frame(grib_path: Path, hour: int, targets: list[tuple[dict, Path]]) -> None:
     """Decode one GRIB file once and write a cropped frame for every target."""
     try:
-        import cfgrib
+        import eccodes  # noqa: F401
         import numpy as np
     except ImportError as error:
         raise SystemExit(
-            "Packing requires numpy, xarray, cfgrib, and eccodes. "
-            "Install them or rerun with --download-only.",
+            "Packing requires numpy and eccodes. Install them or rerun with --download-only.",
         ) from error
 
-    datasets = cfgrib.open_datasets(
-        grib_path,
-        backend_kwargs={"indexpath": ""},
+    results, valid_time = extract_frame_arrays(
+        grib_path, [manifest["region"] for manifest, _ in targets]
     )
-    try:
-        results = extract_frame_arrays(datasets, [manifest["region"] for manifest, _ in targets])
-        valid_time = infer_valid_time(datasets)
-        for (manifest, out_root), (arrays, coords, dims) in zip(targets, results):
-            frame = frame_for_hour(manifest, hour)
-            output_path = out_root / frame["path"]
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(
-                output_path,
-                **arrays,
-                latitude=coords["latitude"].astype("float32"),
-                longitude=coords["longitude"].astype("float32"),
-                levels=coords["levels"].astype("float32"),
-                variable_names=np.array(list(arrays.keys())),
-            )
+    for (manifest, out_root), (arrays, coords, dims) in zip(targets, results):
+        frame = frame_for_hour(manifest, hour)
+        output_path = out_root / frame["path"]
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            output_path,
+            **arrays,
+            latitude=coords["latitude"].astype("float32"),
+            longitude=coords["longitude"].astype("float32"),
+            levels=coords["levels"].astype("float32"),
+            variable_names=np.array(list(arrays.keys())),
+        )
 
-            frame["status"] = "prepared"
-            frame["source_grib"] = str(grib_path)
-            frame["shape"] = dims
-            frame["dtype"] = "float16"
-            frame["valid_time_utc"] = valid_time
-    finally:
-        for dataset in datasets:
-            dataset.close()
+        frame["status"] = "prepared"
+        frame["source_grib"] = str(grib_path)
+        frame["shape"] = dims
+        frame["dtype"] = "float16"
+        frame["valid_time_utc"] = valid_time
 
 
 # The HRRR grid is Lambert conformal, so its rows/columns are rotated against
@@ -415,7 +417,7 @@ def nearest_source_index(source_lat: Any, source_lon: Any, target_lat: Any, targ
     return nearest
 
 
-def grid_rotation(data_array: Any, source_lon: Any) -> Optional[Any]:
+def grid_rotation(grid: dict, source_lon: Any) -> Optional[Any]:
     """Angle (radians) between grid-relative and earth-relative winds per cell.
 
     Returns None when the GRIB already stores earth-relative components or is
@@ -423,22 +425,18 @@ def grid_rotation(data_array: Any, source_lon: Any) -> Optional[Any]:
     """
     import numpy as np
 
-    attrs = data_array.attrs
-    if int(attrs.get("GRIB_uvRelativeToGrid", 0)) != 1:
-        return None
-    if str(attrs.get("GRIB_gridType", "")).lower() != "lambert":
+    if grid["uv_relative_to_grid"] != 1 or grid["grid_type"] != "lambert":
         return None
 
-    lat1 = math.radians(float(attrs.get("GRIB_Latin1InDegrees", 38.5)))
-    lat2 = math.radians(float(attrs.get("GRIB_Latin2InDegrees", 38.5)))
+    lat1 = math.radians(grid["latin1"])
+    lat2 = math.radians(grid["latin2"])
     if abs(lat1 - lat2) < 1e-9:
         cone = math.sin(lat1)
     else:
         cone = math.log(math.cos(lat1) / math.cos(lat2)) / math.log(
             math.tan(math.pi / 4 + lat2 / 2) / math.tan(math.pi / 4 + lat1 / 2)
         )
-    central_lon = float(attrs.get("GRIB_LoVInDegrees", 262.5))
-    delta = ((source_lon - central_lon + 180.0) % 360.0) - 180.0
+    delta = ((source_lon - grid["lov"] + 180.0) % 360.0) - 180.0
     return np.radians(cone * delta)
 
 
@@ -459,59 +457,105 @@ def crop_slices(lat: Any, lon: Any, region: dict[str, float]) -> tuple[slice, sl
     return slice(int(rows[0]), int(rows[-1]) + 1), slice(int(columns[0]), int(columns[-1]) + 1)
 
 
-def extract_frame_arrays(
-    datasets: list[Any], regions: list[dict[str, float]]
-) -> list[tuple[dict, dict, dict]]:
-    """Crop every requested variable for every region.
+def variable_for_message(eccodes: Any, message: Any) -> Optional[str]:
+    """Name of the requested variable a GRIB message holds, if any."""
+    param = (
+        eccodes.codes_get(message, "discipline"),
+        eccodes.codes_get(message, "parameterCategory"),
+        eccodes.codes_get(message, "parameterNumber"),
+    )
+    level_type = eccodes.codes_get(message, "typeOfLevel")
+    for name, spec in VARIABLES.items():
+        wanted_type, wanted_level = spec["level"]
+        if spec["param"] != param or wanted_type != level_type:
+            continue
+        if wanted_level is None or wanted_level == eccodes.codes_get(message, "level"):
+            return name
+    return None
 
-    Each variable is decoded from the GRIB exactly once, however many regions
-    are requested; decoding the CONUS-wide messages dominates the run time.
+
+def extract_frame_arrays(
+    grib_path: Path, regions: list[dict[str, float]]
+) -> tuple[list[tuple[dict, dict, dict]], Optional[str]]:
+    """Crop every requested variable for every region, in one pass over the file.
+
+    Each message is decoded once and cropped for every region straight away,
+    so only the small crops are kept; decoding the CONUS-wide messages
+    dominates the run time.
     """
+    import eccodes
     import numpy as np
 
-    natives: list[dict] = [{} for _ in regions]
-    native_coords: list[Optional[dict]] = [None for _ in regions]
-    rotations: list[Optional[Any]] = [None for _ in regions]
+    # crops[region][variable][level] -> 2D array
+    crops: list[dict[str, dict[float, Any]]] = [{} for _ in regions]
+    native_coords: list[dict] = []
     slices: Optional[list[tuple[slice, slice]]] = None
+    grid: Optional[dict] = None
+    valid_time: Optional[str] = None
 
-    for canonical_name, spec in VARIABLES.items():
-        data_array = find_data_array(datasets, spec["aliases"])
-        if data_array is None:
-            continue
+    with open(grib_path, "rb") as handle:
+        while True:
+            message = eccodes.codes_grib_new_from_file(handle)
+            if message is None:
+                break
+            try:
+                name = variable_for_message(eccodes, message)
+                if name is None:
+                    continue
 
-        normalized = normalize_data_array(data_array)
-        coords = extract_coords(normalized)
-        if coords["latitude"].ndim != 2:
-            raise SystemExit(f"{data_array.name} is not on a 2D lat/lon grid.")
-        if slices is None:
-            slices = [
-                crop_slices(coords["latitude"], coords["longitude"], padded_region(region))
-                for region in regions
-            ]
+                shape = (eccodes.codes_get(message, "Ny"), eccodes.codes_get(message, "Nx"))
+                if slices is None:
+                    # Every HRRR message shares one grid: work it out once.
+                    lat = eccodes.codes_get_array(message, "latitudes").reshape(shape)
+                    lon = eccodes.codes_get_array(message, "longitudes").reshape(shape)
+                    lon = np.where(lon > 180, lon - 360, lon)
+                    slices = [crop_slices(lat, lon, padded_region(region)) for region in regions]
+                    native_coords = [
+                        {"latitude": lat[rows, columns], "longitude": lon[rows, columns]}
+                        for rows, columns in slices
+                    ]
+                    grid = {
+                        "grid_type": eccodes.codes_get(message, "gridType"),
+                        "uv_relative_to_grid": eccodes.codes_get(message, "uvRelativeToGrid"),
+                        "latin1": eccodes.codes_get(message, "Latin1InDegrees"),
+                        "latin2": eccodes.codes_get(message, "Latin2InDegrees"),
+                        "lov": eccodes.codes_get(message, "LoVInDegrees"),
+                    }
+                    date = eccodes.codes_get(message, "validityDate")
+                    time = eccodes.codes_get(message, "validityTime")
+                    valid_time = datetime.strptime(f"{date:08d}{time:04d}", "%Y%m%d%H%M").strftime(
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    )
 
-        values = normalized.values  # decodes this variable's GRIB messages once
-        for index, (rows, columns) in enumerate(slices):
-            cropped = np.nan_to_num(
-                values[:, rows, columns].astype("float32"), nan=0.0, posinf=0.0, neginf=0.0
-            )
-            natives[index][canonical_name] = cropped
-            if native_coords[index] is None:
-                native_coords[index] = {
-                    "latitude": coords["latitude"][rows, columns],
-                    "longitude": coords["longitude"][rows, columns],
-                    "levels": coords["levels"],
-                }
-            if canonical_name == "u_wind":
-                rotations[index] = grid_rotation(data_array, coords["longitude"][rows, columns])
-        del values
+                values = eccodes.codes_get_values(message).reshape(shape)
+                if eccodes.codes_get(message, "bitmapPresent"):
+                    values = np.where(values == eccodes.codes_get(message, "missingValue"), 0.0, values)
+                level = float(eccodes.codes_get(message, "level"))
+                for index, (rows, columns) in enumerate(slices):
+                    crops[index].setdefault(name, {})[level] = np.nan_to_num(
+                        values[rows, columns].astype("float32"), nan=0.0, posinf=0.0, neginf=0.0
+                    )
+            finally:
+                eccodes.codes_release(message)
 
-    if not natives[0]:
+    if not crops[0]:
         raise SystemExit("No requested HRRR variables were found in the GRIB file.")
 
-    return [
-        regrid_region(region, native, coords, rotation)
-        for region, native, coords, rotation in zip(regions, natives, native_coords, rotations)
-    ]
+    results = []
+    for region, region_crops, coords in zip(regions, crops, native_coords):
+        # Keep the order of VARIABLES; levels run from the ground up
+        # (highest pressure first).
+        native = {}
+        for name in VARIABLES:
+            if name not in region_crops:
+                continue
+            levels = sorted(region_crops[name], reverse=True)
+            native[name] = np.stack([region_crops[name][level] for level in levels])
+            if "levels" not in coords:
+                coords["levels"] = np.array(levels)
+        rotation = grid_rotation(grid, coords["longitude"]) if "u_wind" in native else None
+        results.append(regrid_region(region, native, coords, rotation))
+    return results, valid_time
 
 
 def regrid_region(
@@ -550,81 +594,6 @@ def regrid_region(
         "variables_missing": sorted(set(VARIABLES) - set(arrays)),
     }
     return arrays, out_coords, dims
-
-
-def find_data_array(datasets: list[Any], aliases: list[str]) -> Optional[Any]:
-    wanted = {alias.lower() for alias in aliases}
-    matches = []
-    for dataset in datasets:
-        for name, data_array in dataset.data_vars.items():
-            candidates = {
-                name.lower(),
-                str(data_array.attrs.get("GRIB_shortName", "")).lower(),
-                str(data_array.attrs.get("standard_name", "")).lower(),
-                str(data_array.attrs.get("long_name", "")).lower(),
-            }
-            if candidates & wanted:
-                matches.append(data_array)
-
-    if not matches:
-        return None
-
-    matches.sort(key=data_array_priority, reverse=True)
-    return matches[0]
-
-
-def data_array_priority(data_array: Any) -> tuple[int, int]:
-    type_of_level = str(data_array.attrs.get("GRIB_typeOfLevel", "")).lower()
-    is_pressure_level = type_of_level == "isobaricinhpa"
-    return (int(is_pressure_level), len(data_array.dims))
-
-
-def normalize_data_array(data_array: Any) -> Any:
-    y_dim, x_dim = horizontal_dims(data_array)
-    vertical = vertical_dim(data_array, y_dim, x_dim)
-    if vertical:
-        return data_array.transpose(vertical, y_dim, x_dim)
-    return data_array.expand_dims({"level": [0]}).transpose("level", y_dim, x_dim)
-
-
-def horizontal_dims(data_array: Any) -> tuple[str, str]:
-    lat = data_array.coords.get("latitude")
-    if lat is not None and len(lat.dims) >= 2:
-        return lat.dims[-2], lat.dims[-1]
-
-    dims = data_array.dims
-    if len(dims) < 2:
-        raise SystemExit(f"{data_array.name} does not have horizontal dimensions.")
-    return dims[-2], dims[-1]
-
-
-def vertical_dim(data_array: Any, y_dim: str, x_dim: str) -> Optional[str]:
-    for dim in data_array.dims:
-        if dim not in {y_dim, x_dim}:
-            return dim
-    return None
-
-
-def extract_coords(data_array: Any) -> dict:
-    import numpy as np
-
-    lat = data_array.coords["latitude"].values
-    lon = data_array.coords["longitude"].values
-    lon = np.where(lon > 180, lon - 360, lon)
-    level_dim = data_array.dims[0]
-    levels = data_array.coords[level_dim].values if level_dim in data_array.coords else np.array([0])
-    return {"latitude": lat, "longitude": lon, "levels": levels}
-
-
-def infer_valid_time(datasets: list[Any]) -> Optional[str]:
-    for dataset in datasets:
-        value = dataset.coords.get("valid_time")
-        if value is not None:
-            try:
-                return str(value.values.astype("datetime64[s]")) + "Z"
-            except AttributeError:
-                return str(value.values)
-    return None
 
 
 def load_targets(args: argparse.Namespace) -> list[tuple[str, dict[str, float], Path]]:
