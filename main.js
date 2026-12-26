@@ -92,6 +92,10 @@ let weatherFrameTimes = null;
 // The two forecast frames being shown: their file suffixes, and the index of
 // the first one among the cycle's prepared frames.
 let weatherFramePair = { suffixes: ["f01", "f02"], index: 0 };
+// Prepared frames of the loaded cycle, in time order: { suffix, timeMs }.
+let weatherFrames = [];
+let weatherCycleId = null;
+let weatherReloading = false;
 let currentWeatherAlpha = 0;
 let selectedWeatherTimeMs = null;
 let weatherTimeSlider = null;
@@ -180,6 +184,7 @@ async function boot() {
   updateCropLayerVisibility();
   resize();
   animate();
+  startWeatherAutoRefresh();
 }
 
 async function loadWeatherManifest() {
@@ -220,26 +225,38 @@ async function loadWeatherFrameTimes(latest) {
       .filter((frame) => frame.status === "prepared" && frame.valid_time_utc)
       .sort((a, b) => a.forecast_hour - b.forecast_hour);
     if (frames.length < 2) return;
-    // A cycle carries more frames than the two shown at once: use the pair
-    // around the current time, so the view stays current until the next
-    // hourly cycle arrives.
-    const now = Date.now();
-    let index = 0;
-    while (index < frames.length - 2 && Date.parse(frames[index + 1].valid_time_utc) <= now) {
-      index += 1;
-    }
-    const suffix = (frame) => `f${String(frame.forecast_hour).padStart(2, "0")}`;
-    weatherFramePair = { suffixes: [suffix(frames[index]), suffix(frames[index + 1])], index };
-    weatherFrameTimes = {
-      startMs: Date.parse(frames[index].valid_time_utc),
-      endMs: Date.parse(frames[index + 1].valid_time_utc),
+    weatherFrames = frames.map((frame) => ({
+      suffix: `f${String(frame.forecast_hour).padStart(2, "0")}`,
+      timeMs: Date.parse(frame.valid_time_utc),
+    }));
+    weatherCycleId = manifest.cycle_id ?? latest.cycle_id ?? null;
+    const index = currentWeatherFrameIndex();
+    weatherFramePair = {
+      suffixes: [weatherFrames[index].suffix, weatherFrames[index + 1].suffix],
+      index,
     };
-    selectedWeatherTimeMs = clamp(Date.now(), weatherFrameTimes.startMs, weatherFrameTimes.endMs);
+    weatherFrameTimes = {
+      startMs: weatherFrames[index].timeMs,
+      endMs: weatherFrames[index + 1].timeMs,
+    };
+    // null follows the clock; dragging the time slider pins a time instead.
+    selectedWeatherTimeMs = null;
     syncWeatherTimeControl();
     updateWeatherAlpha();
   } catch (error) {
     console.warn("Weather frame times unavailable.", error);
   }
+}
+
+// A cycle carries more frames than the two shown at once: the pair around
+// the current time is the one to show. Returns the index of its first frame.
+function currentWeatherFrameIndex() {
+  const now = Date.now();
+  let index = 0;
+  while (index < weatherFrames.length - 2 && weatherFrames[index + 1].timeMs <= now) {
+    index += 1;
+  }
+  return index;
 }
 
 function syncWeatherTimeControl() {
@@ -1397,19 +1414,22 @@ async function addHrrrCloudPreviewLayer() {
   group.name = "HRRR cloud preview";
 
   try {
-    const volume = await loadCloudVolume();
-    addVolumeCloud(group, volume);
-    scene.add(group);
-    if (weatherStatusText) {
-      const { x, y, z } = volume.meta.shape;
-      weatherStatusText.textContent = `${weatherStatusText.textContent} · volume ${x}x${y}x${z}`;
-    }
+    showVolumeCloud(group, await loadCloudVolume());
   } catch (volumeError) {
     console.warn("HRRR volume cloud unavailable; using cloud deck preview.", volumeError);
     await addCloudDeckPreview(group);
   }
 
   return group;
+}
+
+function showVolumeCloud(group, volume) {
+  addVolumeCloud(group, volume);
+  scene.add(group);
+  if (weatherStatusText) {
+    const { x, y, z } = volume.meta.shape;
+    weatherStatusText.textContent = `${weatherStatusText.textContent} · volume ${x}x${y}x${z}`;
+  }
 }
 
 async function addCloudDeckPreview(group) {
@@ -2108,7 +2128,7 @@ function updateWindAnimation() {
   windFlowSystem.positionAttribute.needsUpdate = true;
 
   if (statusText) {
-    const text = `3D wind volume trails | ${windFlowSystem.volume.meta.shape.z} pressure layers | F01/F02 interpolated`;
+    const text = `3D wind volume trails | ${windFlowSystem.volume.meta.shape.z} pressure layers | ${weatherFramePair.suffixes.join("/").toUpperCase()} interpolated`;
     if (statusText.textContent !== text) statusText.textContent = text;
   }
 }
@@ -2960,13 +2980,143 @@ function bindControls() {
   controls.addEventListener("change", scheduleDetailPatchCheck);
 }
 
+const WEATHER_CHECK_MS = 60000;
+// Every this many checks, ask the server whether a newer cycle is out.
+const WEATHER_CYCLE_CHECK_EVERY = 5;
+
+// Keeps an open page current: follows the clock, moves on to the next pair
+// of frames when the hour turns, and picks up each new hourly cycle.
+function startWeatherAutoRefresh() {
+  let checks = 0;
+  const check = async () => {
+    if (document.hidden || weatherReloading) return;
+    checks += 1;
+    weatherReloading = true;
+    try {
+      const following = selectedWeatherTimeMs === null;
+      let reload = weatherFrames.length >= 2 && currentWeatherFrameIndex() !== weatherFramePair.index;
+      if (!reload && checks % WEATHER_CYCLE_CHECK_EVERY === 0) reload = await newerWeatherCycleReady();
+      if (reload) {
+        await reloadWeather();
+      } else if (following) {
+        // The blend between the two frames has moved on with the clock.
+        syncWeatherTimeControl();
+        if (windVolume) applyCloudWindProfile(windVolume);
+        if (checks % WEATHER_CYCLE_CHECK_EVERY === 0 && rainPreviewHasRain()) rebuildRainLayer();
+      }
+    } catch (error) {
+      console.warn("Weather refresh failed; keeping the current data.", error);
+    } finally {
+      weatherReloading = false;
+    }
+  };
+  window.setInterval(check, WEATHER_CHECK_MS);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return;
+    // Back from a hidden tab: look for a new cycle right away.
+    checks = WEATHER_CYCLE_CHECK_EVERY - 1;
+    check();
+  });
+}
+
+async function newerWeatherCycleReady() {
+  const response = await fetch(weatherUrl("latest.json"), { cache: "no-store" });
+  if (!response.ok) return false;
+  const latest = await response.json();
+  if (!latest.cycle_id || latest.cycle_id === weatherCycleId) return false;
+  if ((latest.frame_status ?? []).some((status) => status !== "prepared")) return false;
+  // The rain preview is the last file the pipeline writes for a cycle: once
+  // it belongs to the new cycle, every other file does too.
+  const rainResponse = await fetch(weatherUrl("rain-preview.json"), { cache: "no-store" });
+  if (!rainResponse.ok) return false;
+  const rain = await rainResponse.json();
+  return (rain.frames ?? []).every(
+    (frame) => !frame.source || frame.source.includes(`/${latest.cycle_id}/`),
+  );
+}
+
+// Load the frames for the current time and swap them in. Everything is
+// downloaded first; if any of it fails the scene keeps what it shows and the
+// next check tries again.
+async function reloadWeather() {
+  const previous = {
+    frames: weatherFrames,
+    cycleId: weatherCycleId,
+    pair: weatherFramePair,
+    times: weatherFrameTimes,
+    status: weatherStatusText?.textContent,
+  };
+
+  let cloud;
+  let wind;
+  let rain;
+  try {
+    await loadWeatherManifest();
+    [cloud, wind, rain] = await Promise.all([loadCloudVolume(), loadWindVolume(), loadRainPreview()]);
+    if (!rain) throw new Error("HRRR rain preview unavailable");
+  } catch (error) {
+    weatherFrames = previous.frames;
+    weatherCycleId = previous.cycleId;
+    weatherFramePair = previous.pair;
+    weatherFrameTimes = previous.times;
+    if (weatherStatusText && previous.status) weatherStatusText.textContent = previous.status;
+    [cloud?.texture0, cloud?.texture1, wind?.windTexture].forEach((texture) => texture?.dispose());
+    throw error;
+  }
+
+  // From here to the end nothing awaits, so no frame is drawn half-swapped.
+  const checked = (id, fallback) => document.getElementById(id)?.checked ?? fallback;
+
+  if (cloudLayer) {
+    scene.remove(cloudLayer);
+    disposeObjectTree(cloudLayer);
+  }
+  if (cloudVolumeMaterial) {
+    cloudVolumeMaterial.uniforms.volumeMap0.value?.dispose();
+    cloudVolumeMaterial.uniforms.volumeMap1.value?.dispose();
+  }
+  cloudHalfRes?.target.dispose();
+  cloudHalfRes = null;
+  cloudVolumeMaterial = null;
+  const cloudVisible = checked("toggleCloudLayer", cloudLayer?.visible ?? true);
+  cloudLayer = new THREE.Group();
+  cloudLayer.name = "HRRR cloud preview";
+  showVolumeCloud(cloudLayer, cloud);
+  cloudLayer.visible = cloudVisible;
+
+  if (windLayer) {
+    scene.remove(windLayer);
+    disposeObjectTree(windLayer);
+  }
+  windVolume?.windTexture?.dispose();
+  windFlowSystem = null;
+  windVolume = wind;
+  const windVisible = checked("toggleWindLayer", windLayer?.visible ?? false);
+  windLayer = new THREE.Group();
+  windLayer.name = "HRRR wind flow";
+  addWindVolumeTrails(windLayer, windVolume);
+  windLayer.visible = windVisible;
+  scene.add(windLayer);
+
+  if (rainPreview) {
+    [rainPreview.texture0, rainPreview.texture1, rainPreview.topTexture0, rainPreview.topTexture1]
+      .forEach((texture) => texture?.dispose());
+  }
+  rainPreview = rain;
+
+  updateWeatherAlpha();
+  applyCloudWindProfile(windVolume);
+  rebuildRainLayer();
+  syncWeatherTimeControl();
+}
+
 function scheduleRainLayerRebuild() {
   window.clearTimeout(rainLayerRebuildTimer);
   rainLayerRebuildTimer = window.setTimeout(rebuildRainLayer, 80);
 }
 
 function rebuildRainLayer() {
-  if (!rainPreview || !precipitationLayer) return;
+  if (!precipitationLayer) return;
   const visible = document.getElementById("togglePrecipLayer")?.checked ?? precipitationLayer.visible;
   scene.remove(precipitationLayer);
   disposeObjectTree(precipitationLayer);
