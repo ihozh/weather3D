@@ -2961,6 +2961,7 @@ function bindControls() {
 
   document.getElementById("toggleContours")?.addEventListener("change", (event) => {
     surfaceUniforms.contourOpacity.value = event.target.checked ? 1 : 0;
+    rebuildIsolineLabels();
   });
 
   document.getElementById("toggleCloudLayer").addEventListener("change", (event) => {
@@ -3007,6 +3008,7 @@ function bindControls() {
     updateWeatherAlpha();
     if (windVolume) applyCloudWindProfile(windVolume);
     scheduleRainLayerRebuild();
+    scheduleIsolineLabels();
   });
 
   cropToggleInputs().forEach((input) => {
@@ -3040,6 +3042,7 @@ function startWeatherAutoRefresh() {
         // The blend between the two frames has moved on with the clock.
         syncWeatherTimeControl();
         if (windVolume) applyCloudWindProfile(windVolume);
+        rebuildIsolineLabels();
         if (checks % WEATHER_CYCLE_CHECK_EVERY === 0 && rainPreviewHasRain()) rebuildRainLayer();
       }
     } catch (error) {
@@ -3171,6 +3174,7 @@ const SURFACE_FIELDS = {
     minSpan: 8,
     lineStep: 2,
     lineLabel: "Isotherms (every 2°F)",
+    lineText: (level) => `${level}°`,
     label: (value) => `${Math.round(value)}°F (${Math.round((value - 32) / 1.8)}°C)`,
   },
   humidity: {
@@ -3181,6 +3185,7 @@ const SURFACE_FIELDS = {
     fixedRange: [0, 100],
     lineStep: 5,
     lineLabel: "Humidity lines (every 5%)",
+    lineText: (level) => `${level}%`,
     label: (value) => `${Math.round(value)}%`,
   },
 };
@@ -3313,6 +3318,7 @@ function refreshSurfaceLayer() {
   if (!field || !surfaceData) {
     surfaceUniforms.surfaceOpacity.value = 0;
     if (legend) legend.hidden = true;
+    removeIsolineLabels();
     return;
   }
 
@@ -3344,6 +3350,7 @@ function refreshSurfaceLayer() {
   surfaceUniforms.surfaceStep.value = field.lineStep;
   const lineLabel = document.getElementById("contourLabel");
   if (lineLabel) lineLabel.textContent = field.lineLabel;
+  rebuildIsolineLabels();
 
   if (legend) {
     legend.hidden = false;
@@ -3352,6 +3359,166 @@ function refreshSurfaceLayer() {
     document.getElementById("surfaceLegendMid").textContent = field.label((low + high) / 2);
     document.getElementById("surfaceLegendMax").textContent = field.label(high);
   }
+}
+
+// ---- Numbers on the isolines ----------------------------------------------
+// The shader draws the lines; their numbers are found here on the same grid
+// and drawn as one Points object (a single draw call) from a small atlas.
+
+const ISOLINE_LABEL_PX = 30;
+const ISOLINE_LABEL_MAX = 90;
+let isolineLabels = null;
+let isolineLabelTimer = 0;
+
+function scheduleIsolineLabels() {
+  window.clearTimeout(isolineLabelTimer);
+  isolineLabelTimer = window.setTimeout(rebuildIsolineLabels, 80);
+}
+
+function removeIsolineLabels() {
+  if (!isolineLabels) return;
+  scene.remove(isolineLabels);
+  isolineLabels.geometry.dispose();
+  isolineLabels.material.uniforms.atlas.value.dispose();
+  isolineLabels.material.dispose();
+  isolineLabels = null;
+}
+
+// Where each line level crosses the grid, thinned so numbers keep apart.
+function findIsolineLabelSpots(values, width, height, step) {
+  const sameLevelGap = Math.max(8, width * 0.16);
+  const anyLevelGap = Math.max(4, width * 0.07);
+  const margin = 2;
+  const spots = [];
+
+  const consider = (x, y, from, to) => {
+    // A steep change packs the lines too tightly to carry a number.
+    if (Math.abs(to - from) > step * 1.5) return null;
+    const first = Math.ceil(Math.min(from, to) / step);
+    const last = Math.floor(Math.max(from, to) / step);
+    if (first > last || from === to) return null;
+    const level = first * step;
+    return { level, along: (level - from) / (to - from), x, y };
+  };
+  const accept = (x, y, level) => {
+    if (spots.length >= ISOLINE_LABEL_MAX) return;
+    if (x < margin || y < margin || x > width - 1 - margin || y > height - 1 - margin) return;
+    for (const spot of spots) {
+      const gap = spot.level === level ? sameLevelGap : anyLevelGap;
+      if (Math.hypot(spot.x - x, spot.y - y) < gap) return;
+    }
+    spots.push({ x, y, level });
+  };
+
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const here = values[y * width + x];
+      if (x + 1 < width) {
+        const crossing = consider(x, y, here, values[y * width + x + 1]);
+        if (crossing) accept(x + crossing.along, y, crossing.level);
+      }
+      if (y + 1 < height) {
+        const crossing = consider(x, y, here, values[(y + 1) * width + x]);
+        if (crossing) accept(x, y + crossing.along, crossing.level);
+      }
+    }
+  }
+  return spots;
+}
+
+function createIsolineAtlas(levels, format) {
+  const cell = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = cell * levels.length;
+  canvas.height = cell;
+  const context = canvas.getContext("2d");
+  context.font = "700 52px system-ui, -apple-system, 'Segoe UI', sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.lineJoin = "round";
+  levels.forEach((level, index) => {
+    const x = cell * index + cell / 2;
+    context.lineWidth = 12;
+    context.strokeStyle = "rgba(6, 14, 20, 0.9)";
+    context.strokeText(format(level), x, cell / 2);
+    context.fillStyle = "#ffffff";
+    context.fillText(format(level), x, cell / 2);
+  });
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+function rebuildIsolineLabels() {
+  removeIsolineLabels();
+  const field = SURFACE_FIELDS[surfaceMode];
+  if (!field || !surfaceData || !scene || surfaceUniforms.contourOpacity.value === 0) return;
+
+  // The field as the shader blends it right now, in display units.
+  const { x: width, y: height } = surfaceData.frames[0].shape;
+  const first = surfaceData.frames[0][field.key];
+  const second = surfaceData.frames[1][field.key];
+  const blend = currentWeatherAlpha;
+  const values = new Float32Array(width * height);
+  for (let index = 0; index < values.length; index += 1) {
+    values[index] = field.toDisplay(first[index] + (second[index] - first[index]) * blend);
+  }
+
+  const spots = findIsolineLabelSpots(values, width, height, field.lineStep);
+  if (spots.length === 0) return;
+  const levels = [...new Set(spots.map((spot) => spot.level))].sort((a, b) => a - b);
+
+  const positions = new Float32Array(spots.length * 3);
+  const cells = new Float32Array(spots.length);
+  spots.forEach((spot, index) => {
+    // Grid values sit at cell centres; rows run south to north.
+    const x = ((spot.x + 0.5) / width - 0.5) * terrainWidth;
+    const z = (0.5 - (spot.y + 0.5) / height) * terrainDepth;
+    const { lon, lat } = mapProjection.toGeo(x, z);
+    positions[index * 3] = x;
+    positions[index * 3 + 1] = mapProjection.heightAt(lon, lat) + 0.5;
+    positions[index * 3 + 2] = z;
+    cells[index] = levels.indexOf(spot.level);
+  });
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute("cell", new THREE.BufferAttribute(cells, 1));
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      atlas: { value: createIsolineAtlas(levels, field.lineText) },
+      cellCount: { value: levels.length },
+      pointSize: { value: ISOLINE_LABEL_PX * renderer.getPixelRatio() },
+    },
+    vertexShader: `
+      attribute float cell;
+      uniform float pointSize;
+      varying float vCell;
+      void main() {
+        vCell = cell;
+        gl_PointSize = pointSize;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D atlas;
+      uniform float cellCount;
+      varying float vCell;
+      void main() {
+        vec2 uv = vec2((vCell + gl_PointCoord.x) / cellCount, 1.0 - gl_PointCoord.y);
+        vec4 texel = texture2D(atlas, uv);
+        if (texel.a < 0.05) discard;
+        gl_FragColor = texel;
+      }
+    `,
+  });
+  isolineLabels = new THREE.Points(geometry, material);
+  isolineLabels.frustumCulled = false;
+  // Above the ground and fields, below the clouds.
+  isolineLabels.renderOrder = 4;
+  scene.add(isolineLabels);
 }
 
 function scheduleRainLayerRebuild() {
