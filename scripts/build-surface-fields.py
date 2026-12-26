@@ -34,14 +34,37 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def fill_water_from_land(values: np.ndarray, land: np.ndarray) -> np.ndarray:
+    """Give every water grid point the value of its nearest land point.
+
+    Air over water is often much warmer or colder (and more humid) than over
+    land. The browser only draws land, but it interpolates between grid
+    points, so water points next to the coast would bleed onto the shore.
+    """
+    if land.all() or not land.any():
+        return values
+    land_rows, land_cols = np.nonzero(land)
+    water_rows, water_cols = np.nonzero(~land)
+    distance = (water_rows[:, None] - land_rows[None, :]) ** 2 + (
+        water_cols[:, None] - land_cols[None, :]
+    ) ** 2
+    nearest = np.argmin(distance, axis=1)
+    filled = values.copy()
+    filled[water_rows, water_cols] = values[land_rows[nearest], land_cols[nearest]]
+    return filled
+
+
 def frame_payload(path: Path) -> dict | None:
     frame = np.load(path)
     if any(name not in frame.files for name in FIELDS):
         return None
+    land = frame["land_mask"][0] >= 0.5 if "land_mask" in frame.files else None
     payload: dict = {"source": str(path)}
     for name, (out_name, scale) in FIELDS.items():
         # One level, rows south to north.
         values = np.nan_to_num(frame[name].astype("float32")[0], nan=0.0)
+        if land is not None:
+            values = fill_water_from_land(values, land)
         payload["shape"] = {"y": int(values.shape[0]), "x": int(values.shape[1])}
         payload[out_name] = np.round(values * scale).astype("int32").reshape(-1).tolist()
     return payload

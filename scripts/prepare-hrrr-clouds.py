@@ -71,6 +71,12 @@ VARIABLES = {
         "aliases": ["r2", "2r"],
         "units": "%",
     },
+    # 1 where the model grid point is land, 0 where it is water.
+    "land_mask": {
+        "grib_search": r":LAND:surface:",
+        "aliases": ["lsm", "land"],
+        "units": "1",
+    },
 }
 
 
