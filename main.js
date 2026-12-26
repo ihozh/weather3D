@@ -2918,8 +2918,14 @@ function bindControls() {
     }
   });
 
-  document.getElementById("toggleCsbLayer").addEventListener("change", async (event) => {
+  // The per-crop toggles only show while the field layer is switched on.
+  const cropGroup = document.getElementById("cropGroup");
+  const csbToggle = document.getElementById("toggleCsbLayer");
+  if (cropGroup) cropGroup.hidden = !csbToggle.checked;
+
+  csbToggle.addEventListener("change", async (event) => {
     const toggle = event.target;
+    if (cropGroup) cropGroup.hidden = !toggle.checked;
     if (toggle.checked && !csbLayer && !csbLayerLoading) {
       csbLayerLoading = true;
       try {

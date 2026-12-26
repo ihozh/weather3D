@@ -204,6 +204,10 @@ button[aria-pressed="true"] {
   gap: 9px;
 }
 
+.legend .crop-group[hidden] {
+  display: none;
+}
+
 .legend .crop-group {
   display: grid;
   gap: 8px;
