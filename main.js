@@ -3146,7 +3146,7 @@ const SURFACE_FIELDS = {
     // The range follows the data so local contrasts show, never narrower
     // than this many degrees.
     minSpan: 8,
-    lineStep: 2,
+    lineStep: 1,
     lineText: (level) => `${level}°`,
     label: (value) => `${Math.round(value)}°F (${Math.round((value - 32) / 1.8)}°C)`,
   },
