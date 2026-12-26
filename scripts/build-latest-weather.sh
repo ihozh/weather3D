@@ -6,7 +6,9 @@
 #
 # Env:
 #   REGIONS            space-separated region ids to build (default: all)
-#   FORECAST_HOURS     default "1 2"
+#   FORECAST_HOURS     default "1 2 3". The cycle is published about 1.6 h
+#                      after its nominal time and replaced an hour later,
+#                      so three frames are needed to always bracket "now".
 #   LATEST_LOOKBACK    default 12
 #   CLEAN_HRRR_GRIB    default 1 (delete raw GRIB after processing)
 #   KEEP_HRRR_CYCLES   default 2 (processed cycle dirs kept per region)
@@ -14,7 +16,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-FORECAST_HOURS="${FORECAST_HOURS:-1 2}"
+FORECAST_HOURS="${FORECAST_HOURS:-1 2 3}"
 LATEST_LOOKBACK="${LATEST_LOOKBACK:-12}"
 # Prefer the project venv if it exists; otherwise fall back to system python3.
 if [ -z "${PYTHON_BIN:-}" ]; then
@@ -90,11 +92,12 @@ while read -r REGION_ID OUT WEST SOUTH EAST NORTH; do
       --name "wind-f$(printf "%02d" "${FXX}")"
   done
 
-  FIRST_FXX="$(printf "%02d" "$(printf "%s\n" ${FORECAST_HOURS} | head -n 1)")"
-  SECOND_FXX="$(printf "%02d" "$(printf "%s\n" ${FORECAST_HOURS} | tail -n 1)")"
+  RAIN_FRAMES=()
+  for FXX in ${FORECAST_HOURS}; do
+    RAIN_FRAMES+=("${OUT}/${CYCLE}/f$(printf "%02d" "${FXX}").npz")
+  done
   ${PYTHON_BIN} scripts/build-rain-preview.py \
-    --frame0 "${OUT}/${CYCLE}/f${FIRST_FXX}.npz" \
-    --frame1 "${OUT}/${CYCLE}/f${SECOND_FXX}.npz" \
+    --frames "${RAIN_FRAMES[@]}" \
     --out "${OUT}/rain-preview.json"
 
   if [ "${KEEP_HRRR_CYCLES}" -gt 0 ]; then

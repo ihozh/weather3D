@@ -21,7 +21,7 @@ jobs:
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_DEFAULT_REGION: auto
       PYTHON_BIN: python
-      FORECAST_HOURS: "1 2"
+      FORECAST_HOURS: "1 2 3"
       LATEST_LOOKBACK: "12"
 
     steps:

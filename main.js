@@ -89,6 +89,9 @@ let windVolume = null;
 let cloudVolumeMaterial = null;
 let cloudAnimationStart = performance.now();
 let weatherFrameTimes = null;
+// The two forecast frames being shown: their file suffixes, and the index of
+// the first one among the cycle's prepared frames.
+let weatherFramePair = { suffixes: ["f01", "f02"], index: 0 };
 let currentWeatherAlpha = 0;
 let selectedWeatherTimeMs = null;
 let weatherTimeSlider = null;
@@ -217,9 +220,19 @@ async function loadWeatherFrameTimes(latest) {
       .filter((frame) => frame.status === "prepared" && frame.valid_time_utc)
       .sort((a, b) => a.forecast_hour - b.forecast_hour);
     if (frames.length < 2) return;
+    // A cycle carries more frames than the two shown at once: use the pair
+    // around the current time, so the view stays current until the next
+    // hourly cycle arrives.
+    const now = Date.now();
+    let index = 0;
+    while (index < frames.length - 2 && Date.parse(frames[index + 1].valid_time_utc) <= now) {
+      index += 1;
+    }
+    const suffix = (frame) => `f${String(frame.forecast_hour).padStart(2, "0")}`;
+    weatherFramePair = { suffixes: [suffix(frames[index]), suffix(frames[index + 1])], index };
     weatherFrameTimes = {
-      startMs: Date.parse(frames[0].valid_time_utc),
-      endMs: Date.parse(frames[1].valid_time_utc),
+      startMs: Date.parse(frames[index].valid_time_utc),
+      endMs: Date.parse(frames[index + 1].valid_time_utc),
     };
     selectedWeatherTimeMs = clamp(Date.now(), weatherFrameTimes.startMs, weatherFrameTimes.endMs);
     syncWeatherTimeControl();
@@ -1467,9 +1480,9 @@ async function loadCloudVolume() {
   }
 
   const [frame0, frame1] = await Promise.all([
-    loadCloudFrame("cloud-water-f01"),
-    loadCloudFrame("cloud-water-f02").catch((error) => {
-      console.warn("HRRR F02 cloud volume unavailable; falling back to F01 only.", error);
+    loadCloudFrame(`cloud-water-${weatherFramePair.suffixes[0]}`),
+    loadCloudFrame(`cloud-water-${weatherFramePair.suffixes[1]}`).catch((error) => {
+      console.warn("Second HRRR cloud volume unavailable; falling back to the first only.", error);
       return null;
     }),
   ]);
@@ -1887,9 +1900,9 @@ async function loadWindVolume() {
   }
 
   const [frame0, loadedFrame1] = await Promise.all([
-    loadWindFrame("wind-f01"),
-    loadWindFrame("wind-f02").catch((error) => {
-      console.warn("HRRR F02 wind volume unavailable; falling back to F01 only.", error);
+    loadWindFrame(`wind-${weatherFramePair.suffixes[0]}`),
+    loadWindFrame(`wind-${weatherFramePair.suffixes[1]}`).catch((error) => {
+      console.warn("Second HRRR wind volume unavailable; falling back to the first only.", error);
       return null;
     }),
   ]);
@@ -2755,8 +2768,11 @@ async function loadRainPreview() {
     const response = await fetch(weatherUrl("rain-preview.json"), { cache: "no-store" });
     if (!response.ok) throw new Error(`HRRR rain preview request failed: ${response.status}`);
     const payload = await response.json();
-    const [frame0, frame1 = frame0] = payload.frames ?? [];
+    // One rain frame per forecast frame of the cycle, in the same order.
+    const rainFrames = payload.frames ?? [];
+    const frame0 = rainFrames[weatherFramePair.index] ?? rainFrames[0];
     if (!frame0) throw new Error("HRRR rain preview has no frames");
+    const frame1 = rainFrames[weatherFramePair.index + 1] ?? frame0;
     return {
       texture0: createRainPreviewTexture(frame0),
       texture1: createRainPreviewTexture(frame1),

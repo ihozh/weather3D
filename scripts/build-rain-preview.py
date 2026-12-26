@@ -12,8 +12,13 @@ import numpy as np
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Create browser rain mask JSON from HRRR rain_water.")
-    parser.add_argument("--frame0", type=Path, required=True, help="Prepared HRRR F01 NPZ frame.")
-    parser.add_argument("--frame1", type=Path, required=True, help="Prepared HRRR F02 NPZ frame.")
+    parser.add_argument(
+        "--frames",
+        type=Path,
+        nargs="+",
+        required=True,
+        help="Prepared HRRR NPZ frames, in forecast-hour order.",
+    )
     parser.add_argument(
         "--out",
         type=Path,
@@ -77,7 +82,7 @@ def main() -> None:
     args = parse_args()
     payload = {
         "schema": "hrrr-rain-preview/u8-v0",
-        "frames": [frame_payload(args.frame0), frame_payload(args.frame1)],
+        "frames": [frame_payload(path) for path in args.frames],
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")

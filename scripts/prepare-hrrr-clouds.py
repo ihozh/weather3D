@@ -25,7 +25,7 @@ DEFAULT_REGION = {
     "north": 31.40,
 }
 
-DEFAULT_FORECAST_HOURS = [1, 2]
+DEFAULT_FORECAST_HOURS = [1, 2, 3]
 
 # HRRR pressure-level product names vary by Herbie/cfgrib normalization, so the
 # manifest keeps both display names and GRIB search fragments.
@@ -632,7 +632,8 @@ def load_targets(args: argparse.Namespace) -> list[tuple[str, dict[str, float], 
 def main() -> None:
     args = parse_args()
     cycle = (
-        find_latest_cycle(args.latest_lookback, args.fxx[0], "prs")
+        # The newest cycle that already has every requested forecast hour.
+        find_latest_cycle(args.latest_lookback, max(args.fxx), "prs")
         if args.latest
         else parse_cycle(args.date)
     )

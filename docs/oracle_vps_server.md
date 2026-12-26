@@ -192,7 +192,7 @@ Build script env knobs (already set in the systemd unit, override per-host as
 needed):
 
 ```text
-FORECAST_HOURS="1 2"      # which forecast hours to process per cycle
+FORECAST_HOURS="1 2 3"      # which forecast hours to process per cycle
 LATEST_LOOKBACK=12        # how many cycles back to scan when looking for the
                           # most recent publishable one
 CLEAN_HRRR_GRIB=1         # delete raw .grib2 after processing
