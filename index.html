@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Agricultural Digital Twin</title>
-    <link rel="stylesheet" href="./styles.css?v=surface-1" />
+    <link rel="stylesheet" href="./styles.css?v=contours-1" />
   </head>
   <body>
     <main id="app">
@@ -56,13 +56,17 @@
               <span id="surfaceLegendMax"></span>
             </div>
           </div>
+          <label class="control-row">
+            <input id="toggleContours" type="checkbox" checked />
+            <span><i class="contour"></i>Elevation contours (10 m)</span>
+          </label>
           <div class="legend-divider"></div>
           <label class="control-row">
             <input id="toggleStations" type="checkbox" checked />
             <span><i class="station"></i><span id="stationNetworkLabel">Mesonet stations</span></span>
           </label>
           <label class="control-row">
-            <input id="toggleCsbLayer" type="checkbox" checked />
+            <input id="toggleCsbLayer" type="checkbox" />
             <span><i class="csb"></i>CSB field boundaries</span>
           </label>
           <!-- Per-crop toggles are generated from the active region (src/regions.js). -->
@@ -99,6 +103,6 @@
     </script>
     <!-- Dev: ./main.js (un-bundled, hot edits) -->
     <!-- Prod: ./dist/main.min.js (run scripts/build.sh first) -->
-    <script type="module" src="./main.js?v=surface-1"></script>
+    <script type="module" src="./main.js?v=contours-1"></script>
   </body>
 </html>

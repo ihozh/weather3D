@@ -22,6 +22,7 @@ import {
   csbSimplifyStep,
   csbMinPointDistance,
   mesonetStations,
+  elevationScale,
 } from "./src/constants.js";
 import {
   setTerrainSampler,
@@ -81,6 +82,7 @@ const sunTintColor = new THREE.Color();
 let directionLabels = null;
 let stationLayer = null;
 let csbLayer = null;
+let csbLayerLoading = false;
 let cloudLayer = null;
 let windLayer = null;
 let windAnimationEnabled = false;
@@ -171,7 +173,8 @@ async function boot() {
   stationLayer = addMesonetStations();
 
   const [csbResult, cloudResult, windResult, rainResult, surfaceResult] = await Promise.all([
-    addCsbBoundaryLayer(),
+    // The field mesh is several megabytes: fetched only once it is switched on.
+    document.getElementById("toggleCsbLayer")?.checked ? addCsbBoundaryLayer() : null,
     addHrrrCloudPreviewLayer(),
     addHrrrWindPreviewLayer(),
     loadRainPreview(),
@@ -2943,9 +2946,22 @@ function bindControls() {
     if (stationLayer) stationLayer.visible = event.target.checked;
   });
 
-  document.getElementById("toggleCsbLayer").addEventListener("change", (event) => {
-    if (csbLayer) csbLayer.visible = event.target.checked;
+  document.getElementById("toggleCsbLayer").addEventListener("change", async (event) => {
+    const toggle = event.target;
+    if (toggle.checked && !csbLayer && !csbLayerLoading) {
+      csbLayerLoading = true;
+      try {
+        csbLayer = await addCsbBoundaryLayer();
+      } finally {
+        csbLayerLoading = false;
+      }
+    }
+    if (csbLayer) csbLayer.visible = toggle.checked;
     updateCropLayerVisibility();
+  });
+
+  document.getElementById("toggleContours")?.addEventListener("change", (event) => {
+    surfaceUniforms.contourOpacity.value = event.target.checked ? 1 : 0;
   });
 
   document.getElementById("toggleCloudLayer").addEventListener("change", (event) => {
@@ -3185,13 +3201,22 @@ const surfaceUniforms = {
   surfaceBlend: { value: 0 },
   surfaceOpacity: { value: 0 },
   surfaceStops: { value: SURFACE_FIELDS.temperature.stops.map((hex) => new THREE.Color(hex)) },
+  contourOpacity: { value: 1 },
 };
+// Elevation contours: a thin line every CONTOUR_METERS, a stronger one every
+// fifth.
+const CONTOUR_METERS = 10;
 
-function applySurfaceTint(material) {
+// heightOffset: how far the mesh sits above the true terrain height.
+function applySurfaceTint(material, heightOffset = 0) {
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, surfaceUniforms);
+    shader.uniforms.surfaceHeightOffset = { value: heightOffset };
     shader.vertexShader = shader.vertexShader
-      .replace("#include <common>", "#include <common>\nvarying vec2 vSurfaceUv;")
+      .replace(
+        "#include <common>",
+        "#include <common>\nvarying vec2 vSurfaceUv;\nvarying float vSurfaceMeters;\nuniform float surfaceHeightOffset;",
+      )
       .replace(
         "#include <project_vertex>",
         `#include <project_vertex>
@@ -3199,13 +3224,16 @@ function applySurfaceTint(material) {
         vSurfaceUv = vec2(
           surfaceWorld.x / ${terrainWidth.toFixed(1)} + 0.5,
           0.5 - surfaceWorld.z / ${terrainDepth.toFixed(1)}
-        );`,
+        );
+        vSurfaceMeters = (surfaceWorld.y - surfaceHeightOffset) / ${elevationScale.toFixed(6)};`,
       );
     shader.fragmentShader = shader.fragmentShader
       .replace(
         "#include <common>",
         `#include <common>
         varying vec2 vSurfaceUv;
+        varying float vSurfaceMeters;
+        uniform float contourOpacity;
         uniform sampler2D surfaceMap0;
         uniform sampler2D surfaceMap1;
         uniform float surfaceBlend;
@@ -3228,6 +3256,21 @@ function applySurfaceTint(material) {
           surfaceColor = mix(surfaceColor, surfaceStops[3], clamp(surfaceScaled - 2.0, 0.0, 1.0));
           surfaceColor = mix(surfaceColor, surfaceStops[4], clamp(surfaceScaled - 3.0, 0.0, 1.0));
           diffuseColor.rgb = mix(diffuseColor.rgb, surfaceColor, surfaceOpacity);
+        }
+        // No contours on water, which is flat at sea level.
+        if (contourOpacity > 0.0 && vSurfaceMeters > 0.5) {
+          float minorLevel = vSurfaceMeters / ${CONTOUR_METERS.toFixed(1)};
+          float majorLevel = minorLevel / 5.0;
+          float minorWidth = max(fwidth(minorLevel), 0.00001);
+          float majorWidth = max(fwidth(majorLevel), 0.00001);
+          // Distance to the nearest contour in pixels; lines fade out where
+          // they would sit closer together than a few pixels.
+          float minorLine = (1.0 - smoothstep(0.0, 1.0, abs(fract(minorLevel - 0.5) - 0.5) / minorWidth))
+            * (1.0 - smoothstep(0.2, 0.5, minorWidth));
+          float majorLine = (1.0 - smoothstep(0.0, 1.5, abs(fract(majorLevel - 0.5) - 0.5) / majorWidth))
+            * (1.0 - smoothstep(0.2, 0.5, majorWidth));
+          float contour = max(minorLine * 0.4, majorLine * 0.75) * contourOpacity;
+          diffuseColor.rgb = mix(diffuseColor.rgb, vec3(1.0), contour);
         }`,
       );
   };
@@ -3667,7 +3710,8 @@ function buildDetailPatch(bounds, texture) {
     polygonOffsetUnits: -1,
   });
 
-  applySurfaceTint(material);
+  // The patch is built 0.09 above the terrain height (see its heightValues).
+  applySurfaceTint(material, 0.09);
   const patch = new THREE.Mesh(geometry, material);
   patch.position.set(centerX, 0, centerZ);
   patch.receiveShadow = true;
