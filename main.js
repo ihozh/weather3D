@@ -3345,12 +3345,24 @@ function markInteraction() {
   lastInteractionTime = performance.now();
 }
 
+// Rain drops and wind trails move several times their own width per frame at
+// 30 fps, which reads as flicker, so they keep the full frame rate.
+function fastAnimationVisible() {
+  return Boolean((precipitationSystem && precipitationLayer?.visible) || windLayer?.visible);
+}
+
 function animate() {
   requestAnimationFrame(animate);
   const now = performance.now();
   // The 2 ms slack keeps a 60 Hz display on every second frame despite
   // timer jitter.
-  if (now - lastInteractionTime > IDLE_AFTER_MS && now - lastFrameTime < IDLE_FRAME_MS - 2) return;
+  if (
+    now - lastInteractionTime > IDLE_AFTER_MS &&
+    now - lastFrameTime < IDLE_FRAME_MS - 2 &&
+    !fastAnimationVisible()
+  ) {
+    return;
+  }
   const delta = (now - lastFrameTime) / 1000;
   lastFrameTime = now;
   updateAtmosphere((now - cloudAnimationStart) / 1000);
