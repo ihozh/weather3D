@@ -207,17 +207,11 @@ button[aria-pressed="true"] {
   overflow-wrap: anywhere;
 }
 
-.view-actions {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
 .legend div {
   min-width: 0;
 }
 
-.legend > div:not(.tool-panel-body):not(.legend-status):not(.view-actions):not(.legend-divider):not(.crop-group) {
+.legend > div:not(.tool-panel-body):not(.legend-status):not(.legend-divider):not(.crop-group) {
   display: flex;
   align-items: center;
   gap: 9px;

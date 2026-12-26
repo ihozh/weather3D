@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Agricultural Digital Twin</title>
-    <link rel="stylesheet" href="./styles.css?v=landonly-2" />
+    <link rel="stylesheet" href="./styles.css?v=panel-1" />
   </head>
   <body>
     <main id="app">
@@ -32,11 +32,6 @@
             <span>Weather</span>
             <strong id="weatherStatus">Checking HRRR manifest</strong>
           </div>
-          <div class="view-actions">
-            <button id="viewOverview" type="button">Overview</button>
-            <button id="viewLow" type="button">Low</button>
-            <button id="viewTop" type="button">Top</button>
-          </div>
           <!-- Air temperature / relative humidity at 2 m; one at a time. -->
           <div class="control-pair">
             <label class="control-row">
@@ -57,10 +52,6 @@
             </div>
           </div>
           <div class="legend-divider"></div>
-          <label class="control-row">
-            <input id="toggleStations" type="checkbox" checked />
-            <span><i class="station"></i><span id="stationNetworkLabel">Mesonet stations</span></span>
-          </label>
           <label class="control-row">
             <input id="toggleCsbLayer" type="checkbox" />
             <span><i class="csb"></i>CSB field boundaries</span>
@@ -99,6 +90,6 @@
     </script>
     <!-- Dev: ./main.js (un-bundled, hot edits) -->
     <!-- Prod: ./dist/main.min.js (run scripts/build.sh first) -->
-    <script type="module" src="./main.js?v=landonly-2"></script>
+    <script type="module" src="./main.js?v=panel-1"></script>
   </body>
 </html>

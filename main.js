@@ -2879,9 +2879,6 @@ function setupRegionUi() {
     });
   }
 
-  const stationLabel = document.getElementById("stationNetworkLabel");
-  if (stationLabel) stationLabel.textContent = `${activeRegion.stationNetwork} stations`;
-
   const cropGroup = document.getElementById("cropGroup");
   if (cropGroup) {
     cropGroup.replaceChildren(
@@ -2927,23 +2924,6 @@ function bindControls() {
       body.toggleAttribute("inert", collapsed);
       body.setAttribute("aria-hidden", String(collapsed));
     }
-  });
-
-  document.getElementById("viewOverview").addEventListener("click", () => {
-    setCamera([0, 150, 210], [0, 0, 0]);
-  });
-
-  document.getElementById("viewLow").addEventListener("click", () => {
-    setCamera(activeRegion.lowView.position, activeRegion.lowView.target, [0, 1, 0]);
-    scheduleDetailPatchCheck();
-  });
-
-  document.getElementById("viewTop").addEventListener("click", () => {
-    setCamera([0, 230, 6], [0, 0, 0]);
-  });
-
-  document.getElementById("toggleStations").addEventListener("change", (event) => {
-    if (stationLayer) stationLayer.visible = event.target.checked;
   });
 
   document.getElementById("toggleCsbLayer").addEventListener("change", async (event) => {
@@ -3917,14 +3897,6 @@ function buildDetailPatch(bounds, texture) {
   patch.receiveShadow = true;
   patch.userData.cropMasks = [clearcoatMap, clearcoatRoughnessMap, specularIntensityMap, roughnessMap].filter(Boolean);
   return patch;
-}
-
-function setCamera(position, target, up = [0, 1, 0]) {
-  camera.up.set(...up);
-  camera.position.set(...position);
-  controls.target.set(...target);
-  camera.lookAt(controls.target);
-  controls.update();
 }
 
 function resize() {

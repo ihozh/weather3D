@@ -51,7 +51,6 @@ export const regions = {
     // Prebuilt from waterPath + DEM by scripts/build-water-mask.sh.
     waterMaskPath: "water/water-mask.png",
     cropCategories: crops("corn", "cotton", "peanuts", "soybeans", "pasture"),
-    lowView: { position: [-76, 20, 29], target: [-66, 2, -23] },
     stations: [
       { name: "Agricola", lat: 30.82, lon: -88.5, status: "active" },
       { name: "Andalusia", lat: 31.29, lon: -86.5, status: "active" },
@@ -91,7 +90,6 @@ export const regions = {
     waterMaskPath: "regions/longisland/water-mask.png",
     cropCategories: crops("corn", "potatoes", "rye", "orchard", "pasture"),
     // Low oblique view over the North Fork farmland.
-    lowView: { position: [34, 20, 36], target: [44, 2, -16] },
     // NYS Mesonet standard-network sites inside the bounds
     // (coordinates from api.nysmesonet.org, 2026-12).
     stations: [
